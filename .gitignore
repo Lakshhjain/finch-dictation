@@ -1,0 +1,8 @@
+*.exe
+*.dll
+*.bin
+*.o
+*.wav
+*.finch.txt
+*.zip
+/target/
