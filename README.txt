@@ -1,18 +1,22 @@
 FINCH   /   Offline voice typing for Windows x64
 
 Open Finch.exe with the engine folder beside it. No account or installer.
-The small floating bar appears near the bottom of the primary screen.
+Look for a slim tab halfway down the left edge of the primary screen.
 
-1. Click in a text field. Try a blank Notepad document first.
-2. Press Ctrl + Alt + Space or click the waveform. Wait for Listening.
-3. Speak English. Use the same shortcut or waveform to finish.
-4. Keep the caret in place until the transcript arrives. The bar will say
-   Ready to copy if the original window or focus handle changed.
+1. Place the cursor in a text field.
+2. Hold left Alt while speaking English. Release to stop and paste.
+3. Keep the same field focused until Finch finishes.
 
-Drag the center of the bar to move it. Click the X to discard a recording
-or pending result. Esc also cancels during recording if Windows allows
-Finch to register it. Recording stops automatically after 90 seconds.
-Click the three dots while idle for copy, view, clear, options and quit.
+Hover to reveal the microphone. Click to toggle, or use Ctrl + Alt + Space.
+Right-click while recording to cancel. Pressing another key during an Alt
+hold discards that recording. Maximum recording time is 90 seconds.
+Right-click the idle tab for settings, clipboard actions and Quit.
+Small English is the default for accuracy. Base is faster. Tiny English uses less memory during decoding.
+Choose Edit vocabulary to add names or terms, one per line. For reliable
+whole-phrase corrections, enter a rule such as full request => pull request.
+Rules apply to every matching phrase. Save the file before dictating.
+The file stays next to Finch.exe. Model loading starts during speech.
+
 Auto-paste at cursor is on by default. Turn it off for manual review.
 The filler filter drops standalone um, uh, umm and uhh and capitalizes
 the first ASCII letter when it starts the transcript. Options reset on quit.
@@ -54,8 +58,10 @@ overwriting any existing file of that name. Use mono 16 kHz 16-bit PCM.
 COMPONENTS
 
 The Rust UI uses Win32, WinMM and SendInput. The separate inference worker
-uses whisper.cpp b5907 (Windows x64 CPU) and Whisper tiny.en Q5_1.
+uses whisper.cpp b5907 (Windows x64 CPU) and Whisper small.en, base.en and tiny.en Q5_1.
 See engine/engine.txt and engine/model.txt for licenses.
 https://github.com/ggml-org/whisper.cpp/releases/tag/b5907
 https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-tiny.en-q5_1.bin
 
+
+https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-base.en-q5_1.bin

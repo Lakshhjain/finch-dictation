@@ -1,12 +1,12 @@
 # Finch
 
-Offline English dictation for Windows x64. A Rust floating toolbar captures the default microphone and starts whisper.cpp only when you finish speaking.
+Offline English dictation for Windows x64. A Rust floating toolbar captures the default microphone and loads whisper.cpp while you speak.
 
 ## 20-second demo
 
 ![Finch demo showing the global shortcut, listening and transcription states, and text appearing at the caret](docs/finch-demo.gif)
 
-[Play with audio or download the MP4](https://raw.githubusercontent.com/Lakshhjain/finch-dictation/main/docs/finch-demo.mp4). The walkthrough uses synthetic speech and an illustrated editor to show a verified Finch transcription and insertion.
+[Play with audio or download the MP4](https://raw.githubusercontent.com/Lakshhjain/finch-dictation/main/docs/finch-demo.mp4). The v0.1 walkthrough uses synthetic speech and an illustrated editor to show a verified Finch transcription and insertion.
 
 
 ## Run
@@ -14,10 +14,12 @@ Offline English dictation for Windows x64. A Rust floating toolbar captures the 
 Download [Finch for Windows](https://github.com/Lakshhjain/finch-dictation/releases/latest/download/Finch-Windows-x64.zip), extract the archive and open **Finch.exe** beside the engine folder. The build is unsigned.
 
 1. Put your cursor in a text field.
-2. Press **Ctrl + Alt + Space** and speak for up to 90 seconds.
-3. Press the shortcut again. Keep the same field focused while Finch transcribes and inserts the text.
+2. Hold **left Alt** while speaking. Release it to stop and paste.
+3. Keep the same field focused while Finch transcribes.
 
-Use the waveform if the shortcut is taken. Click **×** to discard, drag the middle to reposition the toolbar, or open **•••** to switch off auto-paste, review the latest transcript or quit.
+Hover over the slim left tab to reveal the microphone. Click to toggle recording or use **Ctrl + Alt + Space**. Right-click to cancel during recording or open settings while idle. Small English is the default for accuracy. Base is faster. Choose Tiny for lower memory use during transcription.
+
+Use **Edit vocabulary** to save names or terms, one per line. Add a rule like **full request => pull request** to replace recurring errors. Save before dictating.
 
 ## Privacy and limits
 

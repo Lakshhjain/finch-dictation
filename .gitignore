@@ -6,3 +6,5 @@
 *.finch.txt
 *.zip
 /target/
+
+/vocabulary.txt
