@@ -1,0 +1,284 @@
+use super::*;
+use std::path::PathBuf;
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetSystemTimes(idle: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+}
+fn cpu_times() -> (u64, u64) {
+    let (mut idle, mut kernel, mut user) = (0, 0, 0);
+    unsafe {
+        GetSystemTimes(&mut idle, &mut kernel, &mut user);
+    }
+    (idle, kernel + user)
+}
+fn choose(model: Model, start: (u64, u64), end: (u64, u64)) -> Model {
+    if model != Model::Auto {
+        return model;
+    }
+    let elapsed = end.1.saturating_sub(start.1);
+    let idle = end.0.saturating_sub(start.0);
+    if elapsed > 0 && idle * 4 < elapsed {
+        Model::Base
+    } else {
+        Model::Small
+    }
+}
+#[test]
+fn load_selection() {
+    assert!(choose(Model::Auto, (0, 0), (20, 100)) == Model::Base);
+    assert!(choose(Model::Auto, (0, 0), (70, 100)) == Model::Small);
+    assert!(choose(Model::Small, (0, 0), (2, 100)) == Model::Small);
+}
+
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+
+const RATE: usize = 16000;
+const FRAME: usize = RATE / 50;
+
+fn energy(block: &[i16]) -> u32 {
+    let sum = block.iter().map(|&v| i64::from(v).pow(2)).sum::<i64>();
+    ((sum / block.len().max(1) as i64) as f64).sqrt() as u32
+}
+
+// Leave consonants and a short pause on either side of the speech.
+pub(super) fn prepare(samples: &[i16]) -> Option<Vec<i16>> {
+    let top = samples.chunks(FRAME).map(energy).max()?;
+    let floor = (top / 60).max(28);
+    let mut voiced = samples
+        .chunks(FRAME)
+        .enumerate()
+        .filter(|(_, f)| energy(f) > floor);
+    let first = voiced.next()?.0;
+    let last = voiced.last()?.0;
+    if last - first < 3 {
+        return None;
+    }
+    let start = first.saturating_sub(9) * FRAME;
+    let end = ((last + 12) * FRAME).min(samples.len());
+    let mut pcm = samples[start..end].to_vec();
+    let gain = (22000.0 / peak(&pcm).max(1) as f32).clamp(1.0, 6.0);
+    for sample in &mut pcm {
+        *sample = (*sample as f32 * gain) as i16;
+    }
+    pcm.resize((pcm.len() + RATE / 8).max(RATE * 11 / 10), 0);
+    Some(pcm)
+}
+
+// Start a decode during a pause. Continuous speech stays together.
+fn boundary(pcm: &[i16]) -> Option<usize> {
+    if pcm.len() < RATE * 4 {
+        return None;
+    }
+    let tail = &pcm[pcm.len() - RATE * 4..];
+    let loud = tail.chunks(FRAME).map(energy).max().unwrap_or(0);
+    let quiet = (loud / 18).clamp(42, 400);
+    if loud > quiet * 3
+        && tail[tail.len() - FRAME * 22..]
+            .chunks(FRAME)
+            .all(|b| energy(b) < quiet)
+    {
+        return Some(pcm.len() - FRAME * 7);
+    }
+    if pcm.len() < RATE * 22 {
+        return None;
+    }
+    let offset = pcm.len() - RATE * 2;
+    let i = pcm[offset..]
+        .chunks(FRAME * 4)
+        .enumerate()
+        .min_by_key(|(_, b)| energy(b))?
+        .0;
+    Some((offset + i * FRAME * 4 + FRAME * 2).min(pcm.len()))
+}
+
+enum Part {
+    Warm,
+    Audio(Vec<i16>),
+    Finish,
+}
+pub(super) struct Session {
+    tx: mpsc::Sender<Part>,
+    result: mpsc::Receiver<Reply>,
+    cancelled: Arc<AtomicBool>,
+    checked: usize,
+    warming: bool,
+}
+impl Session {
+    pub fn start(model: Model, tidy: bool) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let (answer, result) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = cancelled.clone();
+        thread::spawn(move || {
+            let mut text = None;
+            let start = cpu_times();
+            let mut active = model;
+            let mut warm = None;
+            let mut failed = None;
+            while let Ok(part) = rx.recv() {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                match part {
+                    Part::Warm => {
+                        active = choose(model, start, cpu_times());
+                        warm = worker(active, SHORT).ok();
+                    }
+                    Part::Audio(raw) => {
+                        let Some(pcm) = prepare(&raw) else { continue };
+                        let now = Instant::now();
+                        let decoded = recognize(wav(&pcm), tidy, active, warm.take());
+                        if model == Model::Auto
+                            && now.elapsed().as_secs_f32() > pcm.len() as f32 / RATE as f32
+                        {
+                            active = Model::Base;
+                        }
+                        match decoded {
+                            Ok(line) => text = merge(text, Ok(line)).ok(),
+                            Err("No speech heard") => {}
+                            Err(e) => {
+                                failed = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    Part::Finish => break,
+                }
+            }
+            let reply = match failed {
+                Some(e) => Err(e),
+                None => text.ok_or("No speech heard"),
+            };
+            let _ = answer.send(reply);
+        });
+        Self {
+            tx,
+            result,
+            cancelled,
+            checked: 0,
+            warming: false,
+        }
+    }
+    pub fn advance(&mut self, mic: &mut Mic) {
+        self.feed(&mut mic.pcm)
+    }
+    fn feed(&mut self, buffer: &mut Vec<i16>) {
+        if !self.warming && buffer.len() >= RATE / 4 {
+            self.warming = true;
+            let _ = self.tx.send(Part::Warm);
+        }
+        if buffer.len() < self.checked + RATE / 8 {
+            return;
+        }
+        self.checked = buffer.len();
+        if let Some(at) = boundary(buffer) {
+            let rest = buffer.split_off(at);
+            let chunk = std::mem::replace(buffer, rest);
+            let _ = self.tx.send(Part::Audio(chunk));
+            self.checked = 0;
+        }
+    }
+    pub fn finish(self, pcm: Vec<i16>) -> mpsc::Receiver<Reply> {
+        let _ = self.tx.send(Part::Audio(pcm));
+        let _ = self.tx.send(Part::Finish);
+        self.result
+    }
+    pub fn cancel(self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+pub(super) fn data_dir() -> std::io::Result<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(std::io::ErrorKind::NotFound)?)
+        .join("Finch");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+pub(super) fn notes_dir() -> std::io::Result<PathBuf> {
+    let dir = data_dir()?.join("Notes");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+#[repr(C)]
+#[derive(Default)]
+struct LocalTime {
+    year: u16,
+    month: u16,
+    weekday: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    ms: u16,
+}
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetLocalTime(t: &mut LocalTime);
+}
+pub(super) fn save_note(text: &str) -> std::io::Result<PathBuf> {
+    let mut t = LocalTime::default();
+    unsafe {
+        GetLocalTime(&mut t);
+    }
+    let file = notes_dir()?.join(format!(
+        "Finch {:04}-{:02}-{:02} {:02}-{:02}-{:02}-{:03}.txt",
+        t.year, t.month, t.day, t.hour, t.minute, t.second, t.ms
+    ));
+    let mut handle = std::fs::File::create_new(&file)?;
+    handle.write_all(text.as_bytes())?;
+    handle.sync_all()?;
+    Ok(file)
+}
+
+#[test]
+fn trim_and_split() {
+    assert!(prepare(&vec![0; RATE]).is_none());
+    let mut samples = vec![0; RATE * 2];
+    samples.extend(vec![900; RATE * 3]);
+    assert_eq!(boundary(&samples), None);
+    samples.extend(vec![0; RATE]);
+    assert!(boundary(&samples).unwrap() > RATE * 5);
+    let trimmed = prepare(&samples).unwrap();
+    assert!((RATE * 3..RATE * 4).contains(&trimmed.len()));
+}
+
+// Run the same PCM preparation and chunking as a live recording.
+pub fn test_wav(path: &std::ffi::OsStr, model: Model) -> Reply {
+    let data = std::fs::read(path).map_err(|_| "Unable to open WAV")?;
+    if data.get(..4) != Some(b"RIFF") || data.get(8..12) != Some(b"WAVE") {
+        return Err("Invalid WAV");
+    }
+    let mut offset = 12;
+    let mut valid = false;
+    while offset + 8 <= data.len() {
+        let len = u32::from_le_bytes(data[offset + 4..offset + 8].try_into().unwrap()) as usize;
+        let bytes = data
+            .get(offset + 8..offset + 8 + len)
+            .ok_or("Invalid WAV")?;
+        match &data[offset..offset + 4] {
+            b"fmt " => {
+                valid = bytes.len() >= 16
+                    && bytes[..8] == [1, 0, 1, 0, 128, 62, 0, 0]
+                    && bytes[14..16] == [16, 0]
+            }
+            b"data" if valid => {
+                let mut session = Session::start(model, true);
+                let mut pcm = vec![];
+                for part in bytes.chunks(1600) {
+                    pcm.extend(
+                        part.chunks_exact(2)
+                            .map(|b| i16::from_le_bytes([b[0], b[1]])),
+                    );
+                    session.feed(&mut pcm);
+                }
+                return session.finish(pcm).recv().unwrap_or(Err("Engine failed"));
+            }
+            _ => {}
+        }
+        offset += 8 + len + len % 2;
+    }
+    Err("Expected 16kHz mono PCM")
+}

@@ -1,30 +1,43 @@
 FINCH   /   Offline voice typing for Windows x64
 
 Open Finch.exe with the engine folder beside it. No account or installer.
-Look for a slim tab halfway down the left edge of the primary screen.
+Look for a slim tab halfway down the right edge of the primary screen.
 
 1. Place the cursor in a text field.
 2. Hold left Alt while speaking English. Release to stop and paste.
 3. Keep the same field focused until Finch finishes.
 
-Hover to reveal the microphone. Click to toggle, or use Ctrl + Alt + Space.
+Hover over the tab to reveal the microphone and voice note buttons. Click to toggle, or use Ctrl + Alt + Space.
 Right-click while recording to cancel. Pressing another key during an Alt
 hold discards that recording. Maximum recording time is 90 seconds.
-Right-click the idle tab for settings, clipboard actions and Quit.
-Small English is the default for accuracy. Base is faster. Tiny English uses less memory during decoding.
-Choose Edit vocabulary to add names or terms, one per line. For reliable
+Release Alt to collapse the tab while text is processed. Right-click the idle tab for status, settings, clipboard actions and Quit.
+Auto starts with Small English under light CPU load and uses Base when
+the PC is busy or transcription falls behind. Pick Small for accuracy,
+Base for balance or Tiny for speed. Finch starts processing at pauses.
+Choose Names and corrections to add names or terms, one per line.
+Use full names before the corrections section for joined-name matching.
+Finch checks similar spellings, so review names before sending. For exact
 whole-phrase corrections, enter a rule such as full request => pull request.
 Rules apply to every matching phrase. Save the file before dictating.
 The file stays next to Finch.exe. Model loading starts during speech.
 
 Auto-paste at cursor is on by default. Turn it off for manual review.
 The filler filter drops standalone um, uh, umm and uhh and capitalizes
-the first ASCII letter when it starts the transcript. Options reset on quit.
+the first ASCII letter when it starts the transcript. Settings persist in %LOCALAPPDATA%\Finch.
+
+VOICE NOTES
+
+Click the lower button or use the shortcut shown on hover. The default is
+Win + Alt + M with Win + Alt + N as a fallback. Click stop or use the same
+shortcut to finish. Esc cancels. Notes use the default microphone, with a
+15-minute limit. Choose Open last note from the menu, or use Open notes
+folder in the right-click menu. Voice notes never auto-paste.
 
 PRIVACY AND LIMITS
 
-Audio passes through memory to a local CPU worker. Finch does not upload
-or save live audio or transcripts. The last successful transcript remains
+Audio passes through memory to a local CPU worker. Finch stores voice note text in
+%LOCALAPPDATA%\Finch\Notes. Regular dictation stays in memory. Audio is
+processed locally and discarded. The last successful transcript remains
 available until cleared, replaced or the app exits. Auto-paste uses direct insertion for standard edit controls. Elsewhere it
 temporarily uses Ctrl+V and tries to restore prior plain text after 750 ms
 unless the clipboard changed. Rich clipboard formats trigger typing instead.
@@ -38,7 +51,7 @@ means Finch sent an edit command, Ctrl+V or Unicode input. Some apps may ignore 
 Use the menu to recover the result. Avoid password fields and terminals.
 Check names, numbers and punctuation. Background noise can cause errors.
 If the mic fails, check Windows microphone permissions for desktop apps
-and the default recording device. If the shortcut is busy, click the wave.
+and the default recording device. If the shortcut is busy, click the microphone.
 If the engine fails, check the engine folder and the Microsoft Visual C++
 x64 runtime. This portable build is unsigned.
 

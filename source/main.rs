@@ -1,5 +1,9 @@
 #![windows_subsystem = "windows"]
+mod dock;
+mod session;
 mod win;
+use dock::{paint, HEIGHT, WIDTH};
+use session::Session;
 use std::{
     cell::RefCell,
     io::Write,
@@ -106,6 +110,23 @@ fn wav(s: &[i16]) -> Vec<u8> {
     v
 }
 fn clean(s: &str, tidy: bool) -> String {
+    // Keep the intended word when speech recognition repeats a whole segment.
+    let trimmed = s.trim();
+    let s = if tidy && trimmed.len() > 40 {
+        trimmed
+            .match_indices(' ')
+            .find_map(|(at, _)| {
+                let (first, second) = trimmed.split_at(at);
+                if first.ends_with(['.', '?', '!']) && first.eq_ignore_ascii_case(second.trim()) {
+                    Some(first)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
     let mut text = s
         .split_whitespace()
         .filter(|word| {
@@ -129,18 +150,119 @@ fn clean(s: &str, tidy: bool) -> String {
 #[derive(Default, Clone, Copy, PartialEq)]
 enum Model {
     #[default]
+    Auto,
     Small,
     Base,
     Tiny,
 }
 type Reply = Result<String, &'static str>;
-const SHORT: usize = 320;
+const SHORT: usize = 256;
 struct WarmWorker(std::process::Child);
 impl Drop for WarmWorker {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+// Match a joined or misspelled full name only when the user supplied a
+// unique two-part spelling. Exact aliases are applied first.
+fn name_key(s: &str) -> String {
+    let mut key = String::new();
+    for c in s
+        .chars()
+        .filter(|ch| ch.is_ascii_alphabetic())
+        .map(|ch| ch.to_ascii_lowercase())
+    {
+        if !matches!(c, 'a' | 'e' | 'i' | 'o' | 'u') && !key.ends_with(c) {
+            key.push(c);
+        }
+    }
+    key
+}
+fn restore_names(text: String, words: &str) -> String {
+    let mut known = std::collections::HashMap::new();
+    for line in words
+        .lines()
+        .take_while(|v| v.trim() != "# Corrections only")
+        .map(str::trim)
+        .take(200)
+    {
+        let pieces: Vec<_> = line.split_whitespace().collect();
+        if pieces.len() != 2
+            || !pieces.iter().all(|part| {
+                part.len() >= 3
+                    && part.starts_with(|c: char| c.is_ascii_uppercase())
+                    && part.chars().all(|c| c.is_ascii_alphabetic())
+            })
+        {
+            continue;
+        }
+        let key = name_key(line);
+        if key.len() < 5 {
+            continue;
+        }
+        let entry = known.entry(key).or_insert(Some(line));
+        if *entry != Some(line) {
+            *entry = None;
+        }
+    }
+    if known.is_empty() {
+        return text;
+    }
+    let mut spans = Vec::new();
+    let mut start = None;
+    for (i, ch) in text.char_indices().chain([(text.len(), ' ')]) {
+        if ch.is_alphanumeric() {
+            start.get_or_insert(i);
+        } else if let Some(left) = start.take() {
+            spans.push((left, i));
+        }
+    }
+    let mut result = String::new();
+    let mut from = 0;
+    for (index, &(a, b)) in spans.iter().enumerate() {
+        if a < from || !text[a..b].starts_with(|c: char| c.is_ascii_uppercase()) {
+            continue;
+        }
+        let pair = spans
+            .get(index + 1)
+            .filter(|&&(next, _)| text[b..next].trim().is_empty())
+            .map(|&(_, end)| end);
+        for end in pair.into_iter().chain([b]) {
+            let candidate = &text[a..end];
+            if !candidate.is_ascii() || candidate.len() < 7 {
+                continue;
+            }
+            if let Some(Some(canonical)) = known.get(&name_key(candidate)) {
+                if canonical.len().abs_diff(candidate.len()) > 3
+                    || !canonical[..1].eq_ignore_ascii_case(&candidate[..1])
+                {
+                    continue;
+                }
+                result.push_str(&text[from..a]);
+                result.push_str(canonical);
+                from = end;
+                break;
+            }
+        }
+    }
+    result.push_str(&text[from..]);
+    result
+}
+#[test]
+fn full_name_spelling() {
+    assert_eq!(
+        restore_names("Call Nihakapur, please.".into(), "Neha Kapoor"),
+        "Call Neha Kapoor, please."
+    );
+    assert_eq!(
+        restore_names("Call Nihakapur.".into(), "Neha Kapoor\nNiha Kapur"),
+        "Call Nihakapur."
+    );
+    assert_eq!(
+        restore_names("Call Nihakapur.".into(), ""),
+        "Call Nihakapur."
+    );
 }
 fn correct(mut text: String, rules: &str) -> String {
     for line in rules.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
@@ -178,7 +300,7 @@ fn correct(mut text: String, rules: &str) -> String {
             text = result;
         }
     }
-    text
+    restore_names(text, rules)
 }
 #[test]
 fn vocabulary_rules() {
@@ -203,7 +325,7 @@ fn worker(model: Model, ctx: usize) -> Result<WarmWorker, &'static str> {
         .unwrap()
         .join("engine");
     let model = match model {
-        Model::Small if dir.join("small.bin").is_file() => "small.bin",
+        Model::Auto | Model::Small if dir.join("small.bin").is_file() => "small.bin",
         Model::Tiny => "model.bin",
         _ if dir.join("base.bin").is_file() => "base.bin",
         _ => "model.bin",
@@ -245,7 +367,7 @@ fn worker(model: Model, ctx: usize) -> Result<WarmWorker, &'static str> {
             "-nt",
             "-np",
             "-t",
-            "4",
+            "3",
             "-bs",
             "1",
             "-bo",
@@ -264,8 +386,8 @@ fn worker(model: Model, ctx: usize) -> Result<WarmWorker, &'static str> {
     Ok(WarmWorker(child))
 }
 fn recognize(bytes: Vec<u8>, tidy: bool, model: Model, warm: Option<WarmWorker>) -> Reply {
-    // Whisper uses 50 context positions per second. Reserve a second for boundaries.
-    let required = bytes.len().div_ceil(640) + 50;
+    // Whisper uses 50 context positions per second. Leave headroom for the speech boundaries.
+    let required = bytes.len().saturating_sub(44).div_ceil(640) + 36;
     let ctx = if required <= SHORT {
         SHORT
     } else if required >= 1440 {
@@ -289,7 +411,12 @@ fn recognize(bytes: Vec<u8>, tidy: bool, model: Model, warm: Option<WarmWorker>)
         return Err("Engine failed");
     }
     let text = clean(&String::from_utf8_lossy(&output), tidy);
-    if text.is_empty() || text == "[BLANK_AUDIO]" || text == "(silence)" {
+    if text.is_empty()
+        || matches!(
+            text.to_ascii_lowercase().as_str(),
+            "[blank_audio]" | "(silence)" | "[silence]" | "[music]" | "(music)" | "[inaudible]"
+        )
+    {
         Err("No speech heard")
     } else {
         Ok(correct(text, &vocabulary()))
@@ -508,16 +635,23 @@ struct App {
     previous: Option<mpsc::Receiver<Reply>>,
     model: Model,
     hover: bool,
-    warm: Option<WarmWorker>,
-    warming: bool,
-    show_status: bool,
+    session: Option<Session>,
+    masked: bool,
+    note: bool,
+    last_note: Option<std::path::PathBuf>,
+    note_key: &'static str,
+    over_note: bool,
+    drawn: Option<u8>,
+    hover_blocked: bool,
+    hover_until: Option<Instant>,
+    outside_since: Option<Instant>,
     tidy: bool,
     manual: bool,
     ticks: i32,
 }
 impl App {
     unsafe fn start_hold(&mut self, w: H) {
-        if self.mic.is_some() || self.status == "Discarding" {
+        if self.mic.is_some() || self.note || self.status == "Discarding" {
             return;
         }
         // A second phrase can start before the previous transcript arrives.
@@ -560,46 +694,39 @@ impl App {
         if let Some(mut mic) = self.mic.take() {
             UnregisterHotKey(w, 2);
             self.held = false;
-            let warm = self.warm.take();
-            let model = self.model;
             mic.drain(true);
-            if mic.pcm.len() < 4800 || peak(&mic.pcm) < 100 {
-                self.status = "No speech heard";
-                KillTimer(w, 1);
-                self.resume_previous(w);
-            } else {
-                let (tx, rx) = mpsc::channel();
-                self.job = Some(rx);
+            let pcm = std::mem::take(&mut mic.pcm);
+            drop(mic);
+            if let Some(session) = self.session.take() {
+                let result = session.finish(pcm);
                 self.status = "Transcribing";
-                let tidy = self.tidy;
-                let mut samples = std::mem::take(&mut mic.pcm);
-                // Boost quiet microphones without clipping. Pad short words for Whisper.
-                let gain = (19000 / peak(&samples).max(1)).clamp(1, 6);
-                if gain > 1 {
-                    for sample in &mut samples {
-                        *sample *= gain as i16;
-                    }
-                }
-                samples.resize((samples.len() + 3200).max(17600), 0);
-                drop(mic);
-                let previous = self.previous.take();
-                thread::spawn(move || {
-                    let prior = previous.and_then(|rx| rx.recv().ok()).and_then(Result::ok);
-                    let current = recognize(wav(&samples), tidy, model, warm);
-                    let _ = tx.send(merge(prior, current));
-                });
+                self.job = if let Some(prior) = self.previous.take() {
+                    let (tx, rx) = mpsc::channel();
+                    thread::spawn(move || {
+                        let first = prior.recv().ok().and_then(Result::ok);
+                        let second = result.recv().unwrap_or(Err("Engine stopped"));
+                        let _ = tx.send(merge(first, second));
+                    });
+                    Some(rx)
+                } else {
+                    Some(result)
+                };
             }
         } else {
             self.dest = target();
             match Mic::open() {
                 Ok(m) => {
-                    self.warming = false;
+                    self.masked = false;
+                    self.session = Some(Session::start(self.model, self.tidy));
                     self.mic = Some(m);
-                    self.status = "Listening";
+                    self.status = if self.note { "Voice note" } else { "Listening" };
                     SetTimer(w, 1, 40, 0);
                     RegisterHotKey(w, 2, 0x4000, 27);
                 }
-                Err(_) => self.status = "Check microphone",
+                Err(_) => {
+                    self.note = false;
+                    self.status = "Check microphone"
+                }
             }
         }
         InvalidateRect(w, 0, 0);
@@ -610,7 +737,10 @@ impl App {
             return;
         }
         self.held = false;
-        self.warm = None;
+        self.note = false;
+        if let Some(s) = self.session.take() {
+            s.cancel();
+        }
         self.mic = None;
         self.job = None;
         self.status = "Cancelled";
@@ -631,11 +761,8 @@ impl App {
                 self.toggle(w);
                 return;
             }
-            if !self.warming && m.started.elapsed() >= Duration::from_millis(250) {
-                self.warming = true;
-                if self.previous.is_none() {
-                    self.warm = worker(self.model, SHORT).ok();
-                }
+            if !self.masked && m.started.elapsed() >= Duration::from_millis(200) {
+                self.masked = true;
                 // Mark this as a used modifier so Windows does not activate the menu on release.
                 if self.held && GetAsyncKeyState(0xa4) < 0 {
                     send(&[0, 2].map(|flags| Key {
@@ -646,14 +773,13 @@ impl App {
                     }));
                 }
             }
-            if self.warm.is_some() && m.started.elapsed() > Duration::from_millis(5200) {
-                self.warm = None;
-            }
             if !m.drain(false) {
                 self.cancel(w);
                 self.status = "Mic disconnected"
-            } else if m.started.elapsed() >= Duration::from_secs(90) {
+            } else if m.started.elapsed() >= Duration::from_secs(if self.note { 900 } else { 90 }) {
                 self.toggle(w)
+            } else if let Some(session) = &mut self.session {
+                session.advance(m);
             }
         } else if let Some(rx) = &self.job {
             let result = match rx.try_recv() {
@@ -666,6 +792,7 @@ impl App {
             };
             self.job = None;
             KillTimer(w, 1);
+            let was_note = std::mem::take(&mut self.note);
             if self.status == "Discarding" {
                 self.status = "Cancelled";
                 InvalidateRect(w, 0, 0);
@@ -674,7 +801,15 @@ impl App {
             match result {
                 Ok(text) => {
                     self.last = text;
-                    if self.manual {
+                    if was_note {
+                        match session::save_note(&self.last) {
+                            Ok(path) => {
+                                self.last_note = Some(path);
+                                self.status = "Note saved";
+                            }
+                            Err(_) => self.status = "Ready to copy",
+                        }
+                    } else if self.manual {
                         self.status = "Ready to copy";
                     } else {
                         self.wait = 50;
@@ -686,21 +821,71 @@ impl App {
         }
         InvalidateRect(w, 0, 0);
     }
+    unsafe fn note_action(&mut self, w: H) {
+        if self.job.is_some() || self.wait > 0 || (self.mic.is_some() && !self.note) {
+            return;
+        }
+        self.note = true;
+        self.toggle(w);
+    }
+    fn open_note(&mut self) {
+        if let Some(path) = &self.last_note {
+            if Command::new("notepad.exe").arg(path).spawn().is_err() {
+                self.status = "Open failed";
+            }
+        }
+    }
+    fn preferences(&mut self, save: bool) {
+        let Ok(dir) = session::data_dir() else { return };
+        let path = dir.join("preferences.txt");
+        if save {
+            let model = match self.model {
+                Model::Auto => "auto",
+                Model::Base => "base",
+                Model::Tiny => "tiny",
+                Model::Small => "small",
+            };
+            if std::fs::write(path, format!("{} {} {}", model, self.tidy, self.manual)).is_err() {
+                self.status = "Settings error";
+            }
+        } else if let Ok(value) = std::fs::read_to_string(path) {
+            let mut items = value.split_whitespace();
+            self.model = match items.next() {
+                Some("base") => Model::Base,
+                Some("tiny") => Model::Tiny,
+                Some("small") => Model::Small,
+                _ => Model::Auto,
+            };
+            self.tidy = items.next() != Some("false");
+            self.manual = items.next() == Some("true");
+        }
+    }
     unsafe fn menu(&mut self, w: H) {
         if self.wait > 0 {
             return;
         }
         let menu = CreatePopupMenu();
+        AppendMenuW(menu, 1, 0, wide(self.status).as_ptr());
+        AppendMenuW(menu, 0x800, 0, wide("").as_ptr());
         for (id, label, flag) in [
             (
                 1,
                 "Copy last transcript",
                 if self.last.is_empty() { 1 } else { 0 },
             ),
+            (15, "Open last note", self.last_note.is_none() as u32),
+            (12, "Open notes folder", 0),
+            (13, "Start voice note", 0),
+            (0, "", 0x800),
             (2, "Remove um and uh", 8 * self.tidy as u32),
             (3, "Auto-paste at cursor", 8 * (!self.manual) as u32),
             (4, "Show last transcript", self.last.is_empty() as u32),
             (5, "Clear last transcript", 0),
+            (
+                14,
+                "Auto · adapt to CPU load",
+                8 * (self.model == Model::Auto) as u32,
+            ),
             (
                 11,
                 "Small English · accuracy",
@@ -716,7 +901,8 @@ impl App {
                 "Tiny English · speed",
                 8 * (self.model == Model::Tiny) as u32,
             ),
-            (10, "Edit vocabulary", 0),
+            (10, "Names and corrections", 0),
+            (0, "", 0x800),
             (6, "How to use Finch", 0),
             (7, "Quit Finch", 0),
         ] {
@@ -748,6 +934,16 @@ impl App {
                 self.last.clear();
                 self.status = "Finch";
             }
+            15 => self.open_note(),
+            12 => {
+                if session::notes_dir()
+                    .and_then(|dir| Command::new("explorer.exe").arg(dir).spawn())
+                    .is_err()
+                {
+                    self.status = "Open failed";
+                }
+            }
+            13 => self.note_action(w),
             10 => {
                 let path = std::env::current_exe()
                     .unwrap()
@@ -762,11 +958,12 @@ impl App {
                     self.status = "Open failed";
                 }
             }
+            14 => self.model = Model::Auto,
             11 => self.model = Model::Small,
             8 => self.model = Model::Base,
             9 => self.model = Model::Tiny,
             6 => {
-                MessageBoxW(w,wide("Hold left Alt to speak. Release it to paste at the cursor. Press Esc to discard. Maximum 90 seconds.\n\nYou can also click the microphone or use Ctrl + Alt + Space to toggle recording. Right-click for settings.\n\nTurning off auto-paste keeps the result here for manual copying. Only the latest successful transcript stays in memory.").as_ptr(),wide("Finch  /  Offline dictation").as_ptr(),0x40000);
+                MessageBoxW(w,wide("Hold left Alt to speak. Release it to paste at the cursor. Press Esc to discard. Maximum 90 seconds.\n\nHover over the right tab for the microphone and voice notes. Click the note icon to record up to 15 minutes from your microphone. Click stop to save text locally. Right-click for settings.\n\nTurning off auto-paste keeps the result here for manual copying. Only the latest successful transcript stays in memory.").as_ptr(),wide("Finch  /  Offline dictation").as_ptr(),0x40000);
             }
             7 => {
                 self.cancel(w);
@@ -774,11 +971,12 @@ impl App {
             }
             _ => {}
         }
+        if matches!(id, 2 | 3 | 8 | 9 | 11 | 14) {
+            self.preferences(true);
+        }
         InvalidateRect(w, 0, 0);
     }
 }
-const SLIM: i32 = 11;
-const HEIGHT: i32 = 64;
 fn merge(prior: Option<String>, current: Reply) -> Reply {
     match (prior, current) {
         (Some(a), Ok(b)) => Ok(format!("{a} {b}")),
@@ -812,11 +1010,10 @@ impl Hold {
     }
 }
 #[repr(C)]
-struct Track {
-    size: u32,
-    flags: u32,
-    w: H,
-    time: u32,
+#[derive(Default)]
+struct CursorPoint {
+    x: i32,
+    y: i32,
 }
 #[link(name = "user32")]
 extern "system" {
@@ -829,8 +1026,8 @@ extern "system" {
     fn CallNextHookEx(h: H, c: i32, m: usize, p: H) -> H;
     fn UnhookWindowsHookEx(h: H) -> i32;
     fn PostMessageW(w: H, m: u32, a: usize, b: H) -> i32;
-    fn TrackMouseEvent(t: &mut Track) -> i32;
-    fn SetWindowPos(w: H, after: H, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    fn WindowFromPoint(pt: CursorPoint) -> H;
+
 }
 unsafe extern "system" fn alt_hook(code: i32, msg: usize, data: H) -> H {
     if code == 0 {
@@ -852,32 +1049,6 @@ unsafe extern "system" fn alt_hook(code: i32, msg: usize, data: H) -> H {
     }
     CallNextHookEx(0, code, msg, data)
 }
-impl App {
-    fn width(&self) -> i32 {
-        if self.mic.is_some() || self.job.is_some() || self.show_status {
-            208
-        } else if self.hover {
-            42
-        } else {
-            SLIM
-        }
-    }
-    unsafe fn layout(&self, w: H) {
-        let width = self.width();
-        let mut rect = Rect::default();
-        GetWindowRect(w, &mut rect);
-        if width != rect.r - rect.l {
-            SetWindowPos(w, 0, 0, 0, width, HEIGHT, 0x16);
-            let radius = width.min(38);
-            SetWindowRgn(
-                w,
-                CreateRoundRectRgn(0, 0, width + 1, HEIGHT + 1, radius, radius),
-                1,
-            );
-        }
-        InvalidateRect(w, 0, 0);
-    }
-}
 #[test]
 fn left_alt_hold() {
     let (pressed, start) = Hold::Idle.transition(164, true, false);
@@ -890,138 +1061,11 @@ fn left_alt_hold() {
     assert_eq!(Hold::Idle.transition(164, true, true).1, 0);
     assert_eq!(Hold::Idle.transition(165, true, false).1, 0);
 }
-unsafe fn block(dc: H, x: i32, y: i32, width: i32, height: i32, color: u32) {
-    let brush = CreateSolidBrush(color);
-    FillRect(
-        dc,
-        &Rect {
-            l: x,
-            t: y,
-            r: x + width,
-            b: y + height,
-        },
-        brush,
-    );
-    DeleteObject(brush);
-}
-unsafe fn label(dc: H, s: &str, y: i32, size: i32, bold: i32, color: u32) {
-    let font = CreateFontW(
-        -size,
-        0,
-        0,
-        0,
-        bold,
-        0,
-        0,
-        0,
-        1,
-        0,
-        0,
-        5,
-        0,
-        wide("Segoe UI").as_ptr(),
-    );
-    let old = SelectObject(dc, font);
-    SetTextColor(dc, color);
-    SetBkMode(dc, 1);
-    DrawTextW(
-        dc,
-        wide(s).as_ptr(),
-        -1,
-        &mut Rect {
-            l: 53,
-            t: y,
-            r: 201,
-            b: y + 25,
-        },
-        0x820,
-    );
-    SelectObject(dc, old);
-    DeleteObject(font);
-}
-unsafe fn paint(w: H, a: &App) {
-    let mut ps = [0u64; 16];
-    let screen = BeginPaint(w, ps.as_mut_ptr());
-    let dc = CreateCompatibleDC(screen);
-    let width = a.width();
-    let bitmap = CreateCompatibleBitmap(screen, width, HEIGHT);
-    let old = SelectObject(dc, bitmap);
-    let dark = 0x201c1b;
-    let mint = 0xb6f974;
-    block(dc, 0, 0, width, HEIGHT, dark);
-    if width == SLIM {
-        block(dc, 4, 20, 3, 24, 0xada59f);
-    } else if width == 42 {
-        // Rounded capsule and microphone cradle
-        for (y, x, len) in [
-            (19, 19, 5),
-            (20, 18, 7),
-            (21, 17, 9),
-            (32, 18, 7),
-            (33, 19, 5),
-        ] {
-            block(dc, x, y, len, 1, mint);
-        }
-        block(dc, 17, 22, 9, 10, mint);
-        for x in [12, 29] {
-            block(dc, x, 27, 2, 8, 0xfafafa);
-        }
-        for x in [14, 27] {
-            block(dc, x, 34, 2, 3, 0xfafafa);
-        }
-        block(dc, 16, 37, 11, 2, 0xfafafa);
-        block(dc, 20, 39, 3, 5, 0xfafafa);
-        block(dc, 17, 43, 9, 2, 0xfafafa);
-    } else {
-        let busy = a.job.is_some();
-        for i in 0..5 {
-            let n = (a.ticks / 3 + i * 2).rem_euclid(10);
-            let v = if let Some(m) = &a.mic {
-                3 + m.level * (5 + n) / 10
-            } else if busy {
-                4 + n
-            } else {
-                [4, 9, 13, 8, 5][i as usize]
-            };
-            block(
-                dc,
-                14 + i * 6,
-                32 - v,
-                3,
-                2 * v,
-                if a.mic.is_some() { 0x918aff } else { mint },
-            );
-        }
-        label(dc, a.status, 8, 16, 650, 0xfafafa);
-        let hint = if let Some(m) = &a.mic {
-            let t = m.started.elapsed().as_secs();
-            format!(
-                "{:02}:{:02}   {}",
-                t / 60,
-                t % 60,
-                if a.held {
-                    "Release Alt"
-                } else {
-                    "Click to stop"
-                }
-            )
-        } else if busy {
-            "Local · English".into()
-        } else if a.status == "Ready to copy" {
-            "Right-click to copy".into()
-        } else {
-            "Hold left Alt".into()
-        };
-        label(dc, &hint, 33, 14, 400, 0xbab1a9);
-    }
-    BitBlt(screen, 0, 0, width, HEIGHT, dc, 0, 0, 0xcc0020);
-    SelectObject(dc, old);
-    DeleteObject(bitmap);
-    DeleteDC(dc);
-    EndPaint(w, ps.as_ptr());
-}
-
 thread_local! {static STATE:RefCell<App>=RefCell::new(App{tidy:true,status:"Finch",..Default::default()});}
+unsafe fn pointer_over(w: H) -> bool {
+    let mut pt = [0; 2];
+    GetCursorPos(&mut pt) != 0 && WindowFromPoint(CursorPoint { x: pt[0], y: pt[1] }) == w
+}
 unsafe extern "system" fn proc(w: H, msg: u32, x: usize, y: H) -> H {
     match msg {
         0x84 => return 1,
@@ -1031,7 +1075,7 @@ unsafe extern "system" fn proc(w: H, msg: u32, x: usize, y: H) -> H {
             return 0;
         }
         0x14 => return 1,
-        ALT_EVENT | 0x200 | 0x2a3 | 0x113 | 0x312 | 0x201 | 0x205 | 15 => {}
+        ALT_EVENT | 0x200 | 0x113 | 0x312 | 0x201 | 0x205 | 15 => {}
         _ => return DefWindowProcW(w, msg, x, y),
     }
     STATE.with(|state| {
@@ -1050,21 +1094,25 @@ unsafe extern "system" fn proc(w: H, msg: u32, x: usize, y: H) -> H {
                 _ => return 0,
             },
             0x200 => {
-                if !a.hover {
-                    a.hover = true;
-                    let mut track = Track {
-                        size: size_of::<Track>() as u32,
-                        flags: 2,
-                        w,
-                        time: 0,
-                    };
-                    TrackMouseEvent(&mut track);
-                } else {
+                if a.hover_blocked || a.mic.is_some() || a.job.is_some() || a.wait > 0 {
                     return 0;
                 }
+                let note = (y >> 16) as i16 >= 68;
+                a.hover_until = Some(Instant::now() + Duration::from_secs(2));
+                a.outside_since = None;
+                if a.hover && note == a.over_note {
+                    return 0;
+                }
+                a.hover = true;
+                a.over_note = note;
             }
-            0x2a3 => a.hover = false,
             0x113 if x == 5 => {
+                if (a.hover || a.hover_blocked) && a.mic.is_none() {
+                    let inside = pointer_over(w);
+                    if a.check_hover(inside, Instant::now()) {
+                        a.layout(w);
+                    }
+                }
                 // Reconcile missed keyboard events, including a hook removed by Windows.
                 let down = GetAsyncKeyState(0xa4) < 0;
                 let old = ALT.get();
@@ -1102,18 +1150,18 @@ unsafe extern "system" fn proc(w: H, msg: u32, x: usize, y: H) -> H {
                     return 0;
                 }
             }
-            0x113 if x == 4 => {
-                KillTimer(w, 4);
-                a.show_status = false;
-            }
             0x113 if x == 2 => a.restore(w),
             0x113 if x == 3 => {
                 if a.wait > 0 {
                     a.finish(w)
                 }
             }
-            0x113 => a.tick(w),
+            0x113 if x == 1 => a.tick(w),
+            0x113 => return 0,
             0x312 if x == 2 => a.cancel(w),
+            0x312 if x == 3 => a.note_action(w),
+            0x201 if a.note_hit((y >> 16) as i32) => a.note_action(w),
+
             0x205 => {
                 if a.mic.is_some() || a.job.is_some() {
                     a.cancel(w)
@@ -1122,13 +1170,15 @@ unsafe extern "system" fn proc(w: H, msg: u32, x: usize, y: H) -> H {
                 }
             }
             0x201 if a.job.is_some() => a.cancel(w),
+
             _ => a.toggle(w),
         }
-        if !matches!(msg, 0x200 | 0x2a3) && !(msg == 0x113 && (x == 2 || x == 4)) {
-            a.show_status = a.mic.is_none() && a.job.is_none() && a.status != "Finch";
-            if a.show_status {
-                SetTimer(w, 4, 1900, 0);
-            }
+        // Clear pointer state when dictation starts or ends. Windows can synthesize
+        // a mouse move after changing the region even with a stationary pointer.
+        if msg != 0x200 && !(msg == 0x113 && x == 2) && a.mic.is_none() {
+            a.dismiss_hover(pointer_over(w));
+        } else if a.mic.is_some() {
+            a.dismiss_hover(false);
         }
         a.layout(w);
         0
@@ -1136,14 +1186,16 @@ unsafe extern "system" fn proc(w: H, msg: u32, x: usize, y: H) -> H {
 }
 #[link(name = "user32")]
 extern "system" {
-    fn GetWindowRect(w: H, r: &mut Rect) -> i32;
+
     fn FindWindowW(class: *const u16, title: H) -> H;
 }
 fn main() {
     unsafe {
         let args: Vec<_> = std::env::args_os().collect();
         if args.len() == 3 && args[1] == "--test-wav" {
-            let r = recognize(std::fs::read(&args[2]).unwrap(), true, Model::Small, None);
+            let mut settings = App::default();
+            settings.preferences(false);
+            let r = session::test_wav(&args[2], settings.model);
             std::fs::write(
                 std::path::Path::new(&args[2]).with_extension("finch.txt"),
                 r.unwrap_or_else(|e| e.to_string()),
@@ -1182,13 +1234,9 @@ fn main() {
             name.as_ptr(),
             wide("Finch").as_ptr(),
             0x80000000,
-            r.l + 7,
-            if probe {
-                -30000
-            } else {
-                (r.b + r.t - HEIGHT) / 2
-            },
-            SLIM,
+            r.r - WIDTH - 3,
+            if probe { -30000 } else { (r.b + r.t) / 2 - 34 },
+            WIDTH,
             HEIGHT,
             0,
             0,
@@ -1198,25 +1246,25 @@ fn main() {
         if w == 0 {
             std::process::exit(1)
         }
-        SetWindowRgn(
-            w,
-            CreateRoundRectRgn(0, 0, SLIM + 1, HEIGHT + 1, SLIM, SLIM),
-            1,
-        );
+        STATE.with(|state| state.borrow_mut().layout(w));
         let mut hook = 0;
         if !probe {
             RegisterHotKey(w, 1, 0x4003, 32);
+            let note_key = if RegisterHotKey(w, 3, 0x4009, 77) != 0 {
+                "Win+Alt+M"
+            } else if RegisterHotKey(w, 3, 0x4009, 78) != 0 {
+                "Win+Alt+N"
+            } else {
+                "Click"
+            };
+            STATE.with(|state| {
+                let mut a = state.borrow_mut();
+                a.note_key = note_key;
+                a.preferences(false);
+            });
             WINDOW.set(w);
             hook = SetWindowsHookExW(13, alt_hook, instance, 0);
             SetTimer(w, 5, 32, 0);
-        }
-        if !probe {
-            STATE.with(|state| {
-                let mut a = state.borrow_mut();
-                a.show_status = true;
-                a.layout(w);
-                SetTimer(w, 4, 2600, 0);
-            });
         }
         ShowWindow(w, 4);
         if probe {
@@ -1237,6 +1285,7 @@ fn main() {
         if hook != 0 {
             UnhookWindowsHookEx(hook);
         }
+        UnregisterHotKey(w, 3);
         UnregisterHotKey(w, 1);
     }
 }
@@ -1271,6 +1320,9 @@ mod tests {
     fn tidy() {
         assert_eq!(clean(" um, hello  uh there.", true), "Hello there.");
         assert_eq!(clean("um, hello", false), "um, hello");
+        let phrase = "Please update the project today.";
+        assert_eq!(clean(&format!("{phrase} {phrase}"), true), phrase);
+        assert_eq!(clean("Yes. Yes.", true), "Yes. Yes.");
     }
     #[test]
     fn layout() {
@@ -1313,5 +1365,69 @@ fn insertion_and_selection() {
             );
             assert_eq!(String::from_utf16_lossy(&buf[..result]), expected);
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn release_cancel_and_error_collapse_actual_region() {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowRgn(w: H, r: H) -> i32;
+    }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn GetRgnBox(r: H, rect: &mut Rect) -> i32;
+    }
+    unsafe {
+        let w = CreateWindowExW(
+            0,
+            wide("STATIC").as_ptr(),
+            wide("Finch UI test").as_ptr(),
+            0x80000000,
+            0,
+            0,
+            WIDTH,
+            HEIGHT,
+            0,
+            0,
+            GetModuleHandleW(0),
+            0,
+        );
+        assert_ne!(w, 0);
+        let width = || {
+            let area = CreateRoundRectRgn(0, 0, 1, 1, 1, 1);
+            let mut rect = Rect::default();
+            GetWindowRgn(w, area);
+            GetRgnBox(area, &mut rect);
+            DeleteObject(area);
+            rect.r - rect.l
+        };
+        for action in [2, 3] {
+            STATE.with(|s| {
+                let mut a = s.borrow_mut();
+                a.mic = Some(Mic {
+                    device: 0,
+                    headers: Box::default(),
+                    buffers: Box::new([[0; 800]; N]),
+                    index: 0,
+                    pcm: vec![],
+                    level: 0,
+                    started: Instant::now(),
+                });
+                a.held = true;
+                a.hover = true;
+                a.layout(w);
+            });
+            assert!(width() > 200);
+            proc(w, ALT_EVENT, action, 0);
+            assert!(width() > 0 && width() < 16);
+        }
+        let (tx, rx) = mpsc::channel();
+        STATE.with(|s| s.borrow_mut().job = Some(rx));
+        tx.send(Err("Engine failed")).unwrap();
+        proc(w, 0x113, 1, 0);
+        assert!(width() > 0 && width() < 16);
+        STATE.with(|s| assert_eq!(s.borrow().status, "Engine failed"));
     }
 }
