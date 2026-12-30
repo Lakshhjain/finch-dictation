@@ -11,9 +11,9 @@ Hover over the tab to reveal the microphone and voice note buttons. Click to tog
 Right-click while recording to cancel. Pressing another key during an Alt
 hold discards that recording. Maximum recording time is 90 seconds.
 Release Alt to collapse the tab while text is processed. Right-click the idle tab for status, settings, clipboard actions and Quit.
-Auto starts with Small English under light CPU load and uses Base when
-the PC is busy or transcription falls behind. Pick Small for accuracy,
-Base for balance or Tiny for speed. Finch starts processing at pauses.
+Auto uses Base English for dictation and processes phrases during pauses.
+Auto voice notes use Small or Base based on load. Pick Small for accuracy,
+Base for balance or Tiny for speed.
 Choose Names and corrections to add names or terms, one per line.
 Use full names before the corrections section for joined-name matching.
 Finch checks similar spellings, so review names before sending. For exact

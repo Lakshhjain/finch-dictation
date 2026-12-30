@@ -17,7 +17,7 @@ Download [Finch for Windows](https://github.com/Lakshhjain/finch-dictation/relea
 2. Hold **left Alt** while speaking. Release it to stop and paste.
 3. Keep the same field focused while Finch transcribes.
 
-Hover over the slim right tab to reveal the microphone. Click to toggle recording or use **Ctrl + Alt + Space**. Right-click to cancel during recording or open settings while idle. Auto chooses Small or Base based on CPU load. You can also choose Small, Base or Tiny manually. Settings persist across restarts.
+Hover over the slim right tab to reveal the microphone. Click to toggle recording or use **Ctrl + Alt + Space**. Right-click to cancel during recording or open settings while idle. Auto uses Whisper Base for fast dictation and chooses Small or Base for voice notes based on CPU load. You can also choose Small, Base or Tiny manually. Settings persist across restarts.
 
 Use **Names and corrections** to save names or terms, one per line. Add a rule like **full request => pull request** to replace recurring errors. Save before dictating.
 

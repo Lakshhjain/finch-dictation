@@ -117,7 +117,20 @@ fn clean(s: &str, tidy: bool) -> String {
             .match_indices(' ')
             .find_map(|(at, _)| {
                 let (first, second) = trimmed.split_at(at);
-                if first.ends_with(['.', '?', '!']) && first.eq_ignore_ascii_case(second.trim()) {
+                if !first.ends_with(['.', '?', '!']) {
+                    return None;
+                }
+                // A decoder loop can end mid-sentence at the token limit.
+                let mut rest = second.trim();
+                let mut copies = 1;
+                while rest
+                    .get(..first.len())
+                    .is_some_and(|v| v.eq_ignore_ascii_case(first))
+                {
+                    rest = rest[first.len()..].trim_start();
+                    copies += 1;
+                }
+                if (copies >= 2 && rest.is_empty()) || (copies >= 3 && first.starts_with(rest)) {
                     Some(first)
                 } else {
                     None
@@ -157,7 +170,7 @@ enum Model {
 }
 type Reply = Result<String, &'static str>;
 const SHORT: usize = 256;
-struct WarmWorker(std::process::Child);
+struct WarmWorker(std::process::Child, usize);
 impl Drop for WarmWorker {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -356,6 +369,9 @@ fn worker(model: Model, ctx: usize) -> Result<WarmWorker, &'static str> {
             command.arg("--prompt").arg(format!("{prompt}."));
         }
     }
+    if model == "base.bin" {
+        command.arg("-sns");
+    }
     let child = command
         .current_dir(dir)
         .args([
@@ -383,7 +399,7 @@ fn worker(model: Model, ctx: usize) -> Result<WarmWorker, &'static str> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| "Engine missing")?;
-    Ok(WarmWorker(child))
+    Ok(WarmWorker(child, ctx))
 }
 fn recognize(bytes: Vec<u8>, tidy: bool, model: Model, warm: Option<WarmWorker>) -> Reply {
     // Whisper uses 50 context positions per second. Leave headroom for the speech boundaries.
@@ -396,7 +412,7 @@ fn recognize(bytes: Vec<u8>, tidy: bool, model: Model, warm: Option<WarmWorker>)
         required.next_multiple_of(64)
     };
     let mut process = match warm {
-        Some(p) if ctx == SHORT => p,
+        Some(p) if ctx != 0 && p.1 >= ctx => p,
         old => {
             drop(old);
             worker(model, ctx)?
@@ -696,7 +712,7 @@ impl App {
             self.held = false;
             mic.drain(true);
             let pcm = std::mem::take(&mut mic.pcm);
-            drop(mic);
+            // Begin inference while Windows closes the recording device.
             if let Some(session) = self.session.take() {
                 let result = session.finish(pcm);
                 self.status = "Transcribing";
@@ -717,7 +733,7 @@ impl App {
             match Mic::open() {
                 Ok(m) => {
                     self.masked = false;
-                    self.session = Some(Session::start(self.model, self.tidy));
+                    self.session = Some(Session::start(self.model, self.tidy, self.note));
                     self.mic = Some(m);
                     self.status = if self.note { "Voice note" } else { "Listening" };
                     SetTimer(w, 1, 40, 0);
@@ -883,7 +899,7 @@ impl App {
             (5, "Clear last transcript", 0),
             (
                 14,
-                "Auto · adapt to CPU load",
+                "Auto · fast dictation",
                 8 * (self.model == Model::Auto) as u32,
             ),
             (
@@ -1323,6 +1339,12 @@ mod tests {
         let phrase = "Please update the project today.";
         assert_eq!(clean(&format!("{phrase} {phrase}"), true), phrase);
         assert_eq!(clean("Yes. Yes.", true), "Yes. Yes.");
+        assert_eq!(
+            clean(&format!("{phrase} {phrase} {phrase} Please up"), true),
+            phrase
+        );
+        let different = format!("{phrase} {phrase} Next week.");
+        assert_eq!(clean(&different, true), different);
     }
     #[test]
     fn layout() {

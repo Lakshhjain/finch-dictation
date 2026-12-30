@@ -68,7 +68,20 @@ pub(super) fn prepare(samples: &[i16]) -> Option<Vec<i16>> {
 }
 
 // Start a decode during a pause. Continuous speech stays together.
-fn boundary(pcm: &[i16]) -> Option<usize> {
+fn boundary(pcm: &[i16], fast: bool) -> Option<usize> {
+    // In Auto dictation, decode complete phrases during the next breath.
+    if fast && pcm.len() >= RATE * 3 {
+        let tail = &pcm[pcm.len() - RATE * 3..];
+        let loud = tail.chunks(FRAME).map(energy).max().unwrap_or(0);
+        let quiet = (loud / 24).clamp(42, 300);
+        if loud > quiet * 3
+            && tail[tail.len() - FRAME * 12..]
+                .chunks(FRAME)
+                .all(|b| energy(b) < quiet)
+        {
+            return Some(pcm.len() - FRAME * 5);
+        }
+    }
     if pcm.len() < RATE * 4 {
         return None;
     }
@@ -82,10 +95,10 @@ fn boundary(pcm: &[i16]) -> Option<usize> {
     {
         return Some(pcm.len() - FRAME * 7);
     }
-    if pcm.len() < RATE * 22 {
+    if pcm.len() < if fast { RATE * 21 / 4 } else { RATE * 22 } {
         return None;
     }
-    let offset = pcm.len() - RATE * 2;
+    let offset = pcm.len() - if fast { RATE } else { RATE * 2 };
     let i = pcm[offset..]
         .chunks(FRAME * 4)
         .enumerate()
@@ -95,7 +108,7 @@ fn boundary(pcm: &[i16]) -> Option<usize> {
 }
 
 enum Part {
-    Warm,
+    Warm(usize),
     Audio(Vec<i16>),
     Finish,
 }
@@ -104,10 +117,13 @@ pub(super) struct Session {
     result: mpsc::Receiver<Reply>,
     cancelled: Arc<AtomicBool>,
     checked: usize,
-    warming: bool,
+    warming: usize,
+    fast: bool,
 }
 impl Session {
-    pub fn start(model: Model, tidy: bool) -> Self {
+    pub fn start(model: Model, tidy: bool, note: bool) -> Self {
+        let fast = model == Model::Auto && !note;
+        let model = if fast { Model::Base } else { model };
         let (tx, rx) = mpsc::channel();
         let (answer, result) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -123,9 +139,10 @@ impl Session {
                     return;
                 }
                 match part {
-                    Part::Warm => {
+                    Part::Warm(ctx) => {
                         active = choose(model, start, cpu_times());
-                        warm = worker(active, SHORT).ok();
+                        drop(warm.take());
+                        warm = worker(active, ctx).ok();
                     }
                     Part::Audio(raw) => {
                         let Some(pcm) = prepare(&raw) else { continue };
@@ -159,26 +176,34 @@ impl Session {
             result,
             cancelled,
             checked: 0,
-            warming: false,
+            warming: 0,
+            fast,
         }
     }
     pub fn advance(&mut self, mic: &mut Mic) {
         self.feed(&mut mic.pcm)
     }
     fn feed(&mut self, buffer: &mut Vec<i16>) {
-        if !self.warming && buffer.len() >= RATE / 4 {
-            self.warming = true;
-            let _ = self.tx.send(Part::Warm);
+        // Preload the longer context before the short worker runs out of room.
+        let ctx = if self.fast && buffer.len() >= RATE * 4 {
+            320
+        } else {
+            SHORT
+        };
+        if self.warming != ctx && buffer.len() >= RATE / 6 {
+            self.warming = ctx;
+            let _ = self.tx.send(Part::Warm(ctx));
         }
         if buffer.len() < self.checked + RATE / 8 {
             return;
         }
         self.checked = buffer.len();
-        if let Some(at) = boundary(buffer) {
+        if let Some(at) = boundary(buffer, self.fast) {
             let rest = buffer.split_off(at);
             let chunk = std::mem::replace(buffer, rest);
             let _ = self.tx.send(Part::Audio(chunk));
             self.checked = 0;
+            self.warming = 0;
         }
     }
     pub fn finish(self, pcm: Vec<i16>) -> mpsc::Receiver<Reply> {
@@ -234,13 +259,26 @@ pub(super) fn save_note(text: &str) -> std::io::Result<PathBuf> {
 }
 
 #[test]
+fn fast_dictation() {
+    let mut samples = vec![900; RATE * 3];
+    samples.extend(vec![0; FRAME * 12]);
+    assert!(boundary(&samples, true).is_some());
+    assert_eq!(boundary(&samples, false), None);
+    let continuous = vec![800; RATE * 7];
+    assert!(boundary(&continuous, true).is_some());
+    assert_eq!(boundary(&continuous, false), None);
+    assert!(Session::start(Model::Auto, true, false).fast);
+    assert!(!Session::start(Model::Auto, true, true).fast);
+    assert!(!Session::start(Model::Small, true, false).fast);
+}
+#[test]
 fn trim_and_split() {
     assert!(prepare(&vec![0; RATE]).is_none());
     let mut samples = vec![0; RATE * 2];
     samples.extend(vec![900; RATE * 3]);
-    assert_eq!(boundary(&samples), None);
+    assert_eq!(boundary(&samples, false), None);
     samples.extend(vec![0; RATE]);
-    assert!(boundary(&samples).unwrap() > RATE * 5);
+    assert!(boundary(&samples, false).unwrap() > RATE * 5);
     let trimmed = prepare(&samples).unwrap();
     assert!((RATE * 3..RATE * 4).contains(&trimmed.len()));
 }
@@ -265,7 +303,7 @@ pub fn test_wav(path: &std::ffi::OsStr, model: Model) -> Reply {
                     && bytes[14..16] == [16, 0]
             }
             b"data" if valid => {
-                let mut session = Session::start(model, true);
+                let mut session = Session::start(model, true, false);
                 let mut pcm = vec![];
                 for part in bytes.chunks(1600) {
                     pcm.extend(
