@@ -47,6 +47,18 @@ pub struct Key {
 extern "system" {
     pub fn SetProcessDPIAware() -> i32;
     pub fn RegisterClassW(c: &Class) -> u16;
+    fn LoadImageW(instance: H, name: usize, kind: u32, cx: i32, cy: i32, flags: u32) -> H;
+    pub fn DrawIconEx(
+        dc: H,
+        x: i32,
+        y: i32,
+        icon: H,
+        cx: i32,
+        cy: i32,
+        step: u32,
+        brush: H,
+        flags: u32,
+    ) -> i32;
     pub fn LoadCursorW(h: H, p: usize) -> H;
     pub fn CreateWindowExW(
         ex: u32,
@@ -170,6 +182,22 @@ extern "system" {
     pub fn EnumClipboardFormats(f: u32) -> u32;
     pub fn GetClipboardData(f: u32) -> H;
     pub fn RegisterClipboardFormatW(s: *const u16) -> u32;
+}
+
+// Resource 1 is the multi-size icon embedded by build.ps1. Windows owns
+// the shared handles. A size of zero selects the system icon dimensions.
+pub unsafe fn finch_icon(instance: H, size: i32) -> H {
+    const IMAGE_ICON: u32 = 1;
+    const LR_DEFAULTSIZE: u32 = 0x40;
+    const LR_SHARED: u32 = 0x8000;
+    LoadImageW(
+        instance,
+        1,
+        IMAGE_ICON,
+        size,
+        size,
+        LR_DEFAULTSIZE | LR_SHARED,
+    )
 }
 #[link(name = "kernel32")]
 extern "system" {

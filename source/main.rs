@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod dock;
+mod library;
 mod session;
 mod win;
 use dock::{paint, HEIGHT, WIDTH};
@@ -620,6 +621,11 @@ impl App {
             .collect();
         target() == dest && !modifiers() && send(&keys)
     }
+    fn save_history(&mut self) {
+        if !cfg!(test) && library::record(&self.last).is_err() {
+            self.status = "History save failed";
+        }
+    }
     unsafe fn finish(&mut self, w: H) {
         if self.dest == target() && modifiers() && self.wait > 1 {
             self.wait -= 1;
@@ -633,6 +639,8 @@ impl App {
             } else {
                 "Ready to copy"
             };
+            // Save after insertion, once any back-to-back dictations have merged.
+            self.save_history();
         }
         InvalidateRect(w, 0, 0);
     }
@@ -822,11 +830,13 @@ impl App {
                             Ok(path) => {
                                 self.last_note = Some(path);
                                 self.status = "Note saved";
+                                library::notify();
                             }
                             Err(_) => self.status = "Ready to copy",
                         }
                     } else if self.manual {
                         self.status = "Ready to copy";
+                        self.save_history();
                     } else {
                         self.wait = 50;
                         self.finish(w);
@@ -884,6 +894,9 @@ impl App {
         AppendMenuW(menu, 1, 0, wide(self.status).as_ptr());
         AppendMenuW(menu, 0x800, 0, wide("").as_ptr());
         for (id, label, flag) in [
+            (16, "Notes and history", 0),
+            (17, "Save dictation history", 8 * library::enabled() as u32),
+            (0, "", 0x800),
             (
                 1,
                 "Copy last transcript",
@@ -896,7 +909,7 @@ impl App {
             (2, "Remove um and uh", 8 * self.tidy as u32),
             (3, "Auto-paste at cursor", 8 * (!self.manual) as u32),
             (4, "Show last transcript", self.last.is_empty() as u32),
-            (5, "Clear last transcript", 0),
+            (5, "Clear in-memory transcript", 0),
             (
                 14,
                 "Auto · fast dictation",
@@ -950,6 +963,8 @@ impl App {
                 self.last.clear();
                 self.status = "Finch";
             }
+            16 => library::open(w),
+            17 => library::toggle(w),
             15 => self.open_note(),
             12 => {
                 if session::notes_dir()
@@ -979,7 +994,7 @@ impl App {
             8 => self.model = Model::Base,
             9 => self.model = Model::Tiny,
             6 => {
-                MessageBoxW(w,wide("Hold left Alt to speak. Release it to paste at the cursor. Press Esc to discard. Maximum 90 seconds.\n\nHover over the right tab for the microphone and voice notes. Click the note icon to record up to 15 minutes from your microphone. Click stop to save text locally. Right-click for settings.\n\nTurning off auto-paste keeps the result here for manual copying. Only the latest successful transcript stays in memory.").as_ptr(),wide("Finch  /  Offline dictation").as_ptr(),0x40000);
+                MessageBoxW(w,wide("Hold left Alt to speak. Release it to paste at the cursor. Press Esc to discard. Maximum 90 seconds.\n\nHover over the right tab for the microphone and voice notes. Click the note icon to record up to 15 minutes from your microphone. Click stop to save text locally. Right-click for settings.\n\nTurning off auto-paste keeps the result here for manual copying. Open Notes and history to search saved text. Turn off Save dictation history to stop saving new dictations.").as_ptr(),wide("Finch  /  Offline dictation").as_ptr(),0x40000);
             }
             7 => {
                 self.cancel(w);
@@ -1176,6 +1191,11 @@ unsafe extern "system" fn proc(w: H, msg: u32, x: usize, y: H) -> H {
             0x113 => return 0,
             0x312 if x == 2 => a.cancel(w),
             0x312 if x == 3 => a.note_action(w),
+            0x312 if x == 4 => {
+                if a.mic.is_none() && a.job.is_none() {
+                    library::open(w);
+                }
+            }
             0x201 if a.note_hit((y >> 16) as i32) => a.note_action(w),
 
             0x205 => {
@@ -1208,6 +1228,10 @@ extern "system" {
 fn main() {
     unsafe {
         let args: Vec<_> = std::env::args_os().collect();
+        if args.len() == 2 && args[1] == "--library" {
+            library::run();
+            return;
+        }
         if args.len() == 3 && args[1] == "--test-wav" {
             let mut settings = App::default();
             settings.preferences(false);
@@ -1227,6 +1251,9 @@ fn main() {
             "FinchOfflineDictation1"
         });
         if FindWindowW(name.as_ptr(), 0) != 0 {
+            if !probe {
+                library::run();
+            }
             return;
         }
         let instance = GetModuleHandleW(0);
@@ -1236,7 +1263,7 @@ fn main() {
             extra: 0,
             win_extra: 0,
             instance,
-            icon: 0,
+            icon: finch_icon(instance, 0),
             cursor: LoadCursorW(0, 32512),
             background: 0,
             menu: 0,
@@ -1266,6 +1293,7 @@ fn main() {
         let mut hook = 0;
         if !probe {
             RegisterHotKey(w, 1, 0x4003, 32);
+            RegisterHotKey(w, 4, 0x4009, 72);
             let note_key = if RegisterHotKey(w, 3, 0x4009, 77) != 0 {
                 "Win+Alt+M"
             } else if RegisterHotKey(w, 3, 0x4009, 78) != 0 {
@@ -1301,6 +1329,7 @@ fn main() {
         if hook != 0 {
             UnhookWindowsHookEx(hook);
         }
+        UnregisterHotKey(w, 4);
         UnregisterHotKey(w, 3);
         UnregisterHotKey(w, 1);
     }

@@ -30,12 +30,12 @@ const NOTE_TIP: Shape = (5, 71, 246, 113, 42);
 unsafe fn region((l, t, r, b, d): Shape) -> H {
     CreateRoundRectRgn(l, t, r + 1, b + 1, d, d)
 }
-unsafe fn fill(dc: H, x: i32, y: i32, r: i32, b: i32, c: u32) {
+pub(super) unsafe fn fill(dc: H, x: i32, y: i32, r: i32, b: i32, c: u32) {
     let brush = CreateSolidBrush(c);
     FillRect(dc, &Rect { l: x, t: y, r, b }, brush);
     DeleteObject(brush);
 }
-unsafe fn pill(dc: H, (l, t, r, b, d): Shape, color: u32, border: u32) {
+pub(super) unsafe fn pill(dc: H, (l, t, r, b, d): Shape, color: u32, border: u32) {
     let brush = CreateSolidBrush(color);
     let pen = CreatePen(0, 1, border);
     let old = SelectObject(dc, brush);

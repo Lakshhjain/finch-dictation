@@ -33,11 +33,21 @@ shortcut to finish. Esc cancels. Notes use the default microphone, with a
 15-minute limit. Choose Open last note from the menu, or use Open notes
 folder in the right-click menu. Voice notes never auto-paste.
 
+NOTES AND HISTORY
+
+Right-click Finch and select Notes and history, press Win + Alt + H if
+available, or run Finch again while it is open. Finch.exe --library
+opens just the library. Ctrl + F searches, F5 refreshes, Esc closes.
+Click History on to pause saving future dictations. Pausing preserves
+existing files. Delete permanently removes the selected text file
+after confirmation, including the original file for a voice note.
+
 PRIVACY AND LIMITS
 
 Audio passes through memory to a local CPU worker. Finch stores voice note text in
-%LOCALAPPDATA%\Finch\Notes. Regular dictation stays in memory. Audio is
-processed locally and discarded. The last successful transcript remains
+%LOCALAPPDATA%\Finch\Notes. New dictations are saved as plain text by default in
+%LOCALAPPDATA%\Finch\History until you delete them. Audio is
+processed locally and discarded. A separate in-memory copy of the last successful transcript remains
 available until cleared, replaced or the app exits. Auto-paste uses direct insertion for standard edit controls. Elsewhere it
 temporarily uses Ctrl+V and tries to restore prior plain text after 750 ms
 unless the clipboard changed. Rich clipboard formats trigger typing instead.
@@ -60,7 +70,9 @@ BUILD
 From this folder with an x64 Windows Rust toolchain and linker available
 run the following command while Finch is closed.
 
-rustc --edition 2021 -C opt-level=s -C strip=symbols -C panic=abort source/main.rs -o Finch.exe
+./build.ps1
+
+This PowerShell script embeds assets/finch.ico in Finch.exe.
 
 Run tests with rustc --edition 2021 --test source/main.rs -o tests.exe
 then run tests.exe. No Cargo dependencies. Built with Rust 1.100.1 GNU.

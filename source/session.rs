@@ -244,11 +244,14 @@ extern "system" {
     fn GetLocalTime(t: &mut LocalTime);
 }
 pub(super) fn save_note(text: &str) -> std::io::Result<PathBuf> {
+    save_text(notes_dir()?, text)
+}
+pub(super) fn save_text(dir: PathBuf, text: &str) -> std::io::Result<PathBuf> {
     let mut t = LocalTime::default();
     unsafe {
         GetLocalTime(&mut t);
     }
-    let file = notes_dir()?.join(format!(
+    let file = dir.join(format!(
         "Finch {:04}-{:02}-{:02} {:02}-{:02}-{:02}-{:03}.txt",
         t.year, t.month, t.day, t.hour, t.minute, t.second, t.ms
     ));
