@@ -2,16 +2,17 @@
 
 Offline English dictation for Windows x64. A Rust floating toolbar captures the default microphone and loads whisper.cpp while you speak.
 
-## 20-second demo
+## 15-second demo
 
-![Finch demo showing the global shortcut, listening and transcription states, and text appearing at the caret](docs/finch-demo.gif)
+[![Finch v0.3.1 showing Left Alt dictation, text insertion and the collapsed dock](docs/finch-demo.gif)](docs/finch-demo.mp4)
 
-[Play with audio or download the MP4](https://raw.githubusercontent.com/Lakshhjain/finch-dictation/main/docs/finch-demo.mp4). The v0.1 walkthrough uses synthetic speech and an illustrated editor to show a verified Finch transcription and insertion.
-
+[Watch with sound or download the MP4](https://raw.githubusercontent.com/Lakshhjain/finch-dictation/main/docs/finch-demo.mp4). This illustrated v0.3.1 walkthrough uses synthetic speech and the Finch dock. Timing is illustrative.
 
 ## Run
 
 Download [Finch for Windows](https://github.com/Lakshhjain/finch-dictation/releases/latest/download/Finch-Windows-x64.zip), extract the archive and open **Finch.exe** beside the engine folder. The build is unsigned.
+
+Updates are manual. Choose **Watch → Custom → Releases** on GitHub for notifications. Exit Finch before upgrading and copy your custom `vocabulary.txt` into the new folder if needed.
 
 1. Put your cursor in a text field.
 2. Hold **left Alt** while speaking. Release it to stop and paste.
