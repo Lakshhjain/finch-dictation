@@ -3,10 +3,6 @@
 $ErrorActionPreference = 'Stop'
 $build = Join-Path $PSScriptRoot 'build'
 New-Item -ItemType Directory -Path $build -Force | Out-Null
-$exe = Join-Path $build 'Finch.exe'
-rustc --edition 2021 -C opt-level=s -C strip=symbols -C panic=abort (Join-Path $PSScriptRoot 'source/main.rs') -o $exe
-if ($LASTEXITCODE -ne 0) { throw 'Rust build failed' }
-
 if (-not ('FinchResources' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
@@ -54,6 +50,46 @@ public static class FinchResources {
 }
 '@
 }
-[FinchResources]::Embed($exe, [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'assets/finch.ico')))
-Copy-Item -LiteralPath $exe -Destination (Join-Path $PSScriptRoot 'Finch.exe') -Force
-Write-Output 'Built Finch.exe with the embedded Windows icon.'
+
+# Serialize builds so only the tested executable can reach the installed path.
+$lock = [IO.File]::Open((Join-Path $build 'update.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+try {
+    $source = Join-Path $PSScriptRoot 'source/main.rs'
+    $tests = Join-Path $build 'tests.exe'
+    $stage = Join-Path $build 'Finch.next.exe'
+    $target = Join-Path $PSScriptRoot 'Finch.exe'
+    $backup = Join-Path $build 'Finch.previous.bak'
+
+    rustc --edition 2021 --test $source -o $tests
+    if ($LASTEXITCODE -ne 0) { throw 'Test build failed' }
+    & $tests --test-threads=1
+    if ($LASTEXITCODE -ne 0) { throw 'Tests failed. Finch was left unchanged.' }
+
+    rustc --edition 2021 -C opt-level=s -C strip=symbols -C panic=abort $source -o $stage
+    if ($LASTEXITCODE -ne 0) { throw 'Rust build failed' }
+    [FinchResources]::Embed($stage, [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'assets/finch.ico')))
+    # --measure opens the dock offscreen without registering global shortcuts.
+    $probe = Start-Process -FilePath $stage -ArgumentList '--measure' -WindowStyle Hidden -PassThru
+    if (-not $probe.WaitForExit(15000) -or $probe.ExitCode -ne 0) {
+        throw 'Startup check failed. Finch was left unchanged.'
+    }
+
+    $expected = (Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash
+    $installed = Test-Path -LiteralPath $target -PathType Leaf
+    if ($installed) {
+        [IO.File]::Replace($stage, $target, $backup)
+    } else {
+        [IO.File]::Move($stage, $target)
+    }
+    try {
+        if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne $expected) {
+            throw 'Installed executable differs from the tested build.'
+        }
+    } catch {
+        if ($installed) { [IO.File]::Replace($backup, $target, $stage) }
+        throw
+    }
+    Write-Output "Verified $target ($expected). Reopen Finch if it was running."
+} finally {
+    $lock.Dispose()
+}

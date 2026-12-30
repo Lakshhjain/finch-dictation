@@ -14,7 +14,7 @@ Offline English dictation for Windows x64. A Rust floating toolbar captures the 
 
 Download [Finch for Windows](https://github.com/Lakshhjain/finch-dictation/releases/latest/download/Finch-Windows-x64.zip), extract the archive and open **Finch.exe** beside the engine folder. The build is unsigned.
 
-Updates are manual. Choose **Watch → Custom → Releases** on GitHub for notifications. Exit Finch before upgrading and copy your custom `vocabulary.txt` into the new folder if needed.
+For ZIP installs, follow **Watch → Custom → Releases** on GitHub for notifications. Keep your custom `vocabulary.txt` when upgrading. For a source checkout, use the in-place update below. Finch does not poll GitHub.
 
 1. Put your cursor in a text field.
 2. Hold **left Alt** while speaking. Release it to stop and paste.
@@ -40,13 +40,15 @@ Live audio goes to a local CPU worker through a pipe. Finch keeps the last succe
 
 ## Build from source
 
-With a Windows x64 Rust toolchain and linker, run these commands from the checkout in PowerShell. The setup script downloads the pinned engine and model, checks their SHA-256 hashes and places them under engine/.
+With a Windows x64 Rust toolchain and linker, run these commands from the checkout in PowerShell. Run setup once to download and verify the speech engine and models.
 
 ~~~powershell
 ./setup-engine.ps1
 ./build.ps1
-rustc --edition 2021 --test source/main.rs -o tests.exe
-./tests.exe
 ~~~
 
-The build script embeds the multi-size Windows icon from `assets/finch.ico` and writes `Finch.exe` beside the engine folder. The Rust code has no external crate dependencies. The release ZIP includes the executable, engine, model, source and upstream licenses. See [whisper.cpp](engine/engine.txt) and [Whisper](engine/model.txt) for third-party terms.
+### Update in place
+
+After updating the source, run `./build.ps1` again. It runs the tests, embeds the Windows icon and checks startup before replacing the root `Finch.exe`. It verifies the installed file and keeps the previous build at `build/Finch.previous.bak`. Existing shortcuts still work. If Finch was open, finish dictating, close Notes and history, quit the dock and reopen Finch to use the new build.
+
+The Rust code has no external crate dependencies. See [whisper.cpp](engine/engine.txt) and [Whisper](engine/model.txt) for third-party terms.

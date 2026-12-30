@@ -68,14 +68,15 @@ x64 runtime. This portable build is unsigned.
 BUILD
 
 From this folder with an x64 Windows Rust toolchain and linker available
-run the following command while Finch is closed.
+run the following PowerShell command for both installs and updates.
 
 ./build.ps1
 
-This PowerShell script embeds assets/finch.ico in Finch.exe.
-
-Run tests with rustc --edition 2021 --test source/main.rs -o tests.exe
-then run tests.exe. No Cargo dependencies. Built with Rust 1.100.1 GNU.
+It runs the tests, embeds assets/finch.ico, checks startup, and replaces
+Finch.exe in place. The previous copy is kept in build/Finch.previous.bak.
+If Finch was open, quit the dock and close Notes and history, then reopen
+Finch.exe when convenient. Your settings, vocabulary and notes stay put.
+No Cargo dependencies. Built with Rust 1.100.1 GNU.
 Finch.exe --measure runs the bar offscreen for five seconds without a hotkey.
 Finch.exe --test-wav sample.wav writes sample.finch.txt beside that WAV,
 overwriting any existing file of that name. Use mono 16 kHz 16-bit PCM.
