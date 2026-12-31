@@ -107,7 +107,7 @@ fn boundary(pcm: &[i16], fast: bool) -> Option<usize> {
     Some((offset + i * FRAME * 4 + FRAME * 2).min(pcm.len()))
 }
 
-enum Part {
+pub(super) enum Part {
     Warm(usize),
     Audio(Vec<i16>),
     Finish,
@@ -119,16 +119,27 @@ pub(super) struct Session {
     checked: usize,
     warming: usize,
     fast: bool,
+    stream: bool,
 }
 impl Session {
     pub fn start(model: Model, tidy: bool, note: bool) -> Self {
         let fast = model == Model::Auto && !note;
+        let stream = model == Model::TinyAsr || (fast && streaming::installed());
+        Self::spawn(model, tidy, fast, stream)
+    }
+    fn spawn(model: Model, tidy: bool, fast: bool, stream: bool) -> Self {
+        let hybrid = model == Model::Auto;
         let model = if fast { Model::Base } else { model };
         let (tx, rx) = mpsc::channel();
         let (answer, result) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = cancelled.clone();
         thread::spawn(move || {
+            if stream {
+                let reply = streaming::run(rx, &stop, tidy, hybrid);
+                let _ = answer.send(reply);
+                return;
+            }
             let mut text = None;
             let start = cpu_times();
             let mut active = model;
@@ -178,12 +189,19 @@ impl Session {
             checked: 0,
             warming: 0,
             fast,
+            stream,
         }
     }
     pub fn advance(&mut self, mic: &mut Mic) {
         self.feed(&mut mic.pcm)
     }
     fn feed(&mut self, buffer: &mut Vec<i16>) {
+        if self.stream {
+            if !buffer.is_empty() {
+                let _ = self.tx.send(Part::Audio(std::mem::take(buffer)));
+            }
+            return;
+        }
         // Preload the longer context before the short worker runs out of room.
         let ctx = if self.fast && buffer.len() >= RATE * 4 {
             320
@@ -213,6 +231,17 @@ impl Session {
     }
     pub fn cancel(self) {
         self.cancelled.store(true, Ordering::Release);
+    }
+
+    // Replay through the existing pause-aware decoder only when Auto needs recovery.
+    pub(super) fn retry(audio: &[i16], tidy: bool) -> Reply {
+        let mut session = Self::spawn(Model::Base, tidy, true, false);
+        let mut pcm = Vec::new();
+        for part in audio.chunks(800) {
+            pcm.extend_from_slice(part);
+            session.feed(&mut pcm);
+        }
+        session.finish(pcm).recv().unwrap_or(Err("Engine stopped"))
     }
 }
 
@@ -273,6 +302,9 @@ fn fast_dictation() {
     assert!(Session::start(Model::Auto, true, false).fast);
     assert!(!Session::start(Model::Auto, true, true).fast);
     assert!(!Session::start(Model::Small, true, false).fast);
+    assert!(!Session::start(Model::Auto, true, true).stream);
+    assert!(!Session::start(Model::Tiny, true, false).stream);
+    assert!(Session::start(Model::TinyAsr, true, true).stream);
 }
 #[test]
 fn trim_and_split() {

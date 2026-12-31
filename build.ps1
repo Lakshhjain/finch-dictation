@@ -60,12 +60,32 @@ try {
     $target = Join-Path $PSScriptRoot 'Finch.exe'
     $backup = Join-Path $build 'Finch.previous.bak'
 
-    rustc --edition 2021 --test $source -o $tests
+    $repo = Join-Path $build 'tinyasr'
+    $lib = Join-Path $build 'libtinyasr.rlib'
+    if (!(Test-Path "$repo/src/lib.rs")) { throw 'Run ./setup-tinyasr.ps1 once before building' }
+    $tree = git -C $repo rev-parse HEAD:src
+    git -C $repo diff --quiet HEAD -- src
+    if ($LASTEXITCODE -or $tree -ne 'f596a55ada330c910aa9c13bd56b6475279cfb08') {
+        throw 'Expected the pinned, unmodified TinyASR source tree'
+    }
+    # Response file preserves the quoted cfg value in both Windows PowerShell and pwsh.
+    $flags = Join-Path $build 'tinyasr.args'
+    $stamp = Join-Path $build 'tinyasr.version'
+    $options = @('--crate-type=rlib','--crate-name=tinyasr','--edition=2024','--cfg=feature="std"','-Copt-level=3','-Ccodegen-units=1')
+    $key = "$tree $(rustc -V) $options"
+    if (!(Test-Path $lib) -or !(Test-Path $stamp) -or (Get-Content $stamp -Raw).Trim() -ne $key) {
+        Set-Content $flags -Value $options -Encoding ASCII
+        rustc "@$flags" "$repo/src/lib.rs" -o "$lib.next"
+        if ($LASTEXITCODE) { throw 'TinyASR build failed' }
+        Move-Item -LiteralPath "$lib.next" -Destination $lib -Force
+        Set-Content $stamp -Value $key -Encoding ASCII
+    }
+    rustc --edition 2021 --extern "tinyasr=$lib" --test $source -o $tests
     if ($LASTEXITCODE -ne 0) { throw 'Test build failed' }
     & $tests --test-threads=1
     if ($LASTEXITCODE -ne 0) { throw 'Tests failed. Finch was left unchanged.' }
 
-    rustc --edition 2021 -C opt-level=s -C strip=symbols -C panic=abort $source -o $stage
+    rustc --edition 2021 --extern "tinyasr=$lib" -C opt-level=s -C strip=symbols $source -o $stage
     if ($LASTEXITCODE -ne 0) { throw 'Rust build failed' }
     [FinchResources]::Embed($stage, [IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'assets/finch.ico')))
     # --measure opens the dock offscreen without registering global shortcuts.

@@ -2,6 +2,7 @@
 mod dock;
 mod library;
 mod session;
+mod streaming;
 mod win;
 use dock::{paint, HEIGHT, WIDTH};
 use session::Session;
@@ -165,6 +166,7 @@ fn clean(s: &str, tidy: bool) -> String {
 enum Model {
     #[default]
     Auto,
+    TinyAsr,
     Small,
     Base,
     Tiny,
@@ -332,6 +334,26 @@ fn vocabulary() -> String {
         .and_then(|p| std::fs::read_to_string(p.with_file_name("vocabulary.txt")).ok())
         .unwrap_or_default()
 }
+fn spellings(words: &str) -> Vec<&str> {
+    let mut result = Vec::new();
+    for line in words
+        .lines()
+        .map(str::trim)
+        .take_while(|l| *l != "# Corrections only")
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
+        let term = line
+            .split_once("=>")
+            .map_or(line, |(_, right)| right.trim());
+        if !term.is_empty() && term.len() <= 256 && !result.contains(&term) {
+            result.push(term);
+        }
+        if result.len() == 30 {
+            break;
+        }
+    }
+    result
+}
 fn worker(model: Model, ctx: usize) -> Result<WarmWorker, &'static str> {
     let dir = std::env::current_exe()
         .unwrap()
@@ -347,28 +369,10 @@ fn worker(model: Model, ctx: usize) -> Result<WarmWorker, &'static str> {
     let mut command = Command::new(dir.join("whisper-cli.exe"));
     // Provide optional spelling context for names and specialist terms.
     let words = vocabulary();
-    if !words.is_empty() {
-        let mut spellings = Vec::new();
-        for line in words
-            .lines()
-            .take_while(|l| l.trim() != "# Corrections only")
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        {
-            let spelling = line
-                .split_once("=>")
-                .map_or(line, |(_, right)| right.trim());
-            if !spelling.is_empty() && !spellings.contains(&spelling) {
-                spellings.push(spelling);
-            }
-            if spellings.len() == 30 {
-                break;
-            }
-        }
-        if !spellings.is_empty() {
-            let prompt = spellings.join(", ").chars().take(360).collect::<String>();
-            command.arg("--prompt").arg(format!("{prompt}."));
-        }
+    let spellings = spellings(&words);
+    if !spellings.is_empty() {
+        let prompt = spellings.join(", ").chars().take(360).collect::<String>();
+        command.arg("--prompt").arg(format!("{prompt}."));
     }
     if model == "base.bin" {
         command.arg("-sns");
@@ -724,17 +728,16 @@ impl App {
             if let Some(session) = self.session.take() {
                 let result = session.finish(pcm);
                 self.status = "Transcribing";
-                self.job = if let Some(prior) = self.previous.take() {
-                    let (tx, rx) = mpsc::channel();
-                    thread::spawn(move || {
-                        let first = prior.recv().ok().and_then(Result::ok);
-                        let second = result.recv().unwrap_or(Err("Engine stopped"));
-                        let _ = tx.send(merge(first, second));
-                    });
-                    Some(rx)
-                } else {
-                    Some(result)
-                };
+                let prior = self.previous.take();
+                let (tx, rx) = mpsc::channel();
+                self.job = Some(rx);
+                thread::spawn(move || {
+                    let first = prior.and_then(|p| p.recv().ok()).and_then(Result::ok);
+                    let second = result.recv().unwrap_or(Err("Engine stopped"));
+                    if tx.send(merge(first, second)).is_ok() {
+                        PostMessageW(w, TEXT_READY, 0, 0);
+                    }
+                });
             }
         } else {
             self.dest = target();
@@ -867,6 +870,7 @@ impl App {
         if save {
             let model = match self.model {
                 Model::Auto => "auto",
+                Model::TinyAsr => "tinyasr",
                 Model::Base => "base",
                 Model::Tiny => "tiny",
                 Model::Small => "small",
@@ -878,6 +882,7 @@ impl App {
             let mut items = value.split_whitespace();
             self.model = match items.next() {
                 Some("base") => Model::Base,
+                Some("tinyasr") => Model::TinyAsr,
                 Some("tiny") => Model::Tiny,
                 Some("small") => Model::Small,
                 _ => Model::Auto,
@@ -912,22 +917,27 @@ impl App {
             (5, "Clear in-memory transcript", 0),
             (
                 14,
-                "Auto · fast dictation",
+                "Auto · TinyASR + Whisper",
                 8 * (self.model == Model::Auto) as u32,
             ),
             (
+                18,
+                "TinyASR only · streaming",
+                8 * (self.model == Model::TinyAsr) as u32,
+            ),
+            (
                 11,
-                "Small English · accuracy",
+                "Whisper Small · accuracy",
                 8 * (self.model == Model::Small) as u32,
             ),
             (
                 8,
-                "Base English · balanced",
+                "Whisper Base · balanced",
                 8 * (self.model == Model::Base) as u32,
             ),
             (
                 9,
-                "Tiny English · speed",
+                "Whisper Tiny · lightweight",
                 8 * (self.model == Model::Tiny) as u32,
             ),
             (10, "Names and corrections", 0),
@@ -990,11 +1000,23 @@ impl App {
                 }
             }
             14 => self.model = Model::Auto,
+            18 => self.model = Model::TinyAsr,
             11 => self.model = Model::Small,
             8 => self.model = Model::Base,
             9 => self.model = Model::Tiny,
             6 => {
-                MessageBoxW(w,wide("Hold left Alt to speak. Release it to paste at the cursor. Press Esc to discard. Maximum 90 seconds.\n\nHover over the right tab for the microphone and voice notes. Click the note icon to record up to 15 minutes from your microphone. Click stop to save text locally. Right-click for settings.\n\nTurning off auto-paste keeps the result here for manual copying. Open Notes and history to search saved text. Turn off Save dictation history to stop saving new dictations.").as_ptr(),wide("Finch  /  Offline dictation").as_ptr(),0x40000);
+                let help = concat!(
+                    "Hold left Alt to speak. Release to paste at the cursor. Press Esc to discard. Maximum 90 seconds.\n\n",
+                    "Right-click the tab to choose an engine. Auto streams dictation with TinyASR and uses Whisper for backup and voice notes. TinyASR only streams both.\n\n",
+                    "Hover over the tab and click the note icon to record up to 15 minutes. Click stop to save a text note locally.\n\n",
+                    "Turn off auto-paste to copy manually. Open Notes and history to search saved text or pause history."
+                );
+                MessageBoxW(
+                    w,
+                    wide(help).as_ptr(),
+                    wide("Finch  /  Offline dictation").as_ptr(),
+                    0x40000,
+                );
             }
             7 => {
                 self.cancel(w);
@@ -1002,7 +1024,7 @@ impl App {
             }
             _ => {}
         }
-        if matches!(id, 2 | 3 | 8 | 9 | 11 | 14) {
+        if matches!(id, 2 | 3 | 8 | 9 | 11 | 14 | 18) {
             self.preferences(true);
         }
         InvalidateRect(w, 0, 0);
@@ -1016,6 +1038,7 @@ fn merge(prior: Option<String>, current: Reply) -> Reply {
     }
 }
 const ALT_EVENT: u32 = 0x8001;
+const TEXT_READY: u32 = 0x8002;
 use std::cell::Cell;
 thread_local! {
  static WINDOW:Cell<H>=const{Cell::new(0)};
@@ -1106,7 +1129,7 @@ unsafe extern "system" fn proc(w: H, msg: u32, x: usize, y: H) -> H {
             return 0;
         }
         0x14 => return 1,
-        ALT_EVENT | 0x200 | 0x113 | 0x312 | 0x201 | 0x205 | 15 => {}
+        ALT_EVENT | TEXT_READY | 0x200 | 0x113 | 0x312 | 0x201 | 0x205 | 15 => {}
         _ => return DefWindowProcW(w, msg, x, y),
     }
     STATE.with(|state| {
@@ -1187,6 +1210,8 @@ unsafe extern "system" fn proc(w: H, msg: u32, x: usize, y: H) -> H {
                     a.finish(w)
                 }
             }
+            TEXT_READY if a.job.is_some() => a.tick(w),
+            TEXT_READY => return 0,
             0x113 if x == 1 => a.tick(w),
             0x113 => return 0,
             0x312 if x == 2 => a.cancel(w),

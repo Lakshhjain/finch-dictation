@@ -11,9 +11,12 @@ Hover over the tab to reveal the microphone and voice note buttons. Click to tog
 Right-click while recording to cancel. Pressing another key during an Alt
 hold discards that recording. Maximum recording time is 90 seconds.
 Release Alt to collapse the tab while text is processed. Right-click the idle tab for status, settings, clipboard actions and Quit.
-Auto uses Base English for dictation and processes phrases during pauses.
-Auto voice notes use Small or Base based on load. Pick Small for accuracy,
-Base for balance or Tiny for speed.
+Auto uses TinyASR for dictation. It uses Whisper Base if TinyASR is
+unavailable or hears no words in audio that passes Finch's speech check.
+Auto voice notes use Whisper Small or Base based on load.
+TinyASR only uses streaming for both dictation and notes, without Whisper.
+Streaming processes speech during recording and inserts only the final text.
+Whisper Small, Base and Tiny remain available for both tasks.
 Choose Names and corrections to add names or terms, one per line.
 Use full names before the corrections section for joined-name matching.
 Finch checks similar spellings, so review names before sending. For exact
@@ -67,8 +70,9 @@ x64 runtime. This portable build is unsigned.
 
 BUILD
 
-From this folder with an x64 Windows Rust toolchain and linker available
-run the following PowerShell command for both installs and updates.
+Use Git with sparse checkout and an x64 Windows Rust toolchain with edition
+2024 support and a linker. Run ./setup-engine.ps1 once for a fresh install.
+If you already have Whisper, run ./setup-tinyasr.ps1 once. Then build with
 
 ./build.ps1
 
@@ -83,7 +87,9 @@ overwriting any existing file of that name. Use mono 16 kHz 16-bit PCM.
 
 COMPONENTS
 
-The Rust UI uses Win32, WinMM and SendInput. The separate inference worker
+The Rust UI uses Win32, WinMM and SendInput. TinyASR runs in process with
+en-ru-uk.tzf (English) and silero_vad.onnx. See engine/tinyasr.txt
+and engine/silero.txt for licenses. The separate Whisper worker
 uses whisper.cpp b5907 (Windows x64 CPU) and Whisper small.en, base.en and tiny.en Q5_1.
 See engine/engine.txt and engine/model.txt for licenses.
 https://github.com/ggml-org/whisper.cpp/releases/tag/b5907

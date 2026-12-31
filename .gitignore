@@ -1,6 +1,8 @@
 *.exe
 *.dll
 *.bin
+*.tzf
+*.onnx
 *.o
 *.wav
 *.finch.txt

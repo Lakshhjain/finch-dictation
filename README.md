@@ -2,7 +2,7 @@
 
 # Finch
 
-Offline English dictation for Windows x64. A Rust floating toolbar captures the default microphone and loads whisper.cpp while you speak.
+Offline English dictation for Windows x64. Finch records from the default microphone and transcribes on your CPU with TinyASR or whisper.cpp.
 
 ## 15-second demo
 
@@ -20,7 +20,17 @@ For ZIP installs, follow **Watch → Custom → Releases** on GitHub for notific
 2. Hold **left Alt** while speaking. Release it to stop and paste.
 3. Keep the same field focused while Finch transcribes.
 
-Hover over the slim right tab to reveal the microphone. Click to toggle recording or use **Ctrl + Alt + Space**. Right-click to cancel during recording or open settings while idle. Auto uses Whisper Base for fast dictation and chooses Small or Base for voice notes based on CPU load. You can also choose Small, Base or Tiny manually. Settings persist across restarts.
+Hover over the slim right tab to reveal the microphone. Click to toggle recording or use **Ctrl + Alt + Space**. Right-click to cancel during recording or open settings while idle. Settings persist across restarts. If you previously chose a Whisper model, select Auto to try streaming.
+
+### Choose an engine
+
+| Right-click menu | Dictation | Voice notes |
+| --- | --- | --- |
+| **Auto · TinyASR + Whisper** (default) | TinyASR, with Whisper Base as backup | Whisper Small or Base based on CPU load |
+| **TinyASR only · streaming** | TinyASR | TinyASR |
+| **Whisper Small**, **Whisper Base**, **Whisper Tiny** | Selected Whisper model | Selected Whisper model |
+
+TinyASR processes audio while you speak and reviews the final phrase when you release Alt. Finch inserts only the finished text. Auto falls back to Whisper if TinyASR is unavailable or returns no words for audio that passes Finch's speech check. It does not run both engines on every phrase. The English pack stays warm for up to a minute after the last recording starts.
 
 Use **Names and corrections** to save names or terms, one per line. Add a rule like **full request => pull request** to replace recurring errors. Save before dictating.
 
@@ -36,11 +46,11 @@ New dictations are saved by default as plain text in `%LOCALAPPDATA%\Finch\Histo
 
 ## Privacy and limits
 
-Live audio goes to a local CPU worker through a pipe. Finch keeps the last successful transcript in memory. Auto-paste may temporarily use the Windows clipboard. The focus check cannot distinguish every field inside a browser. Review important text before sending it. See [the user guide](README.txt) for details.
+TinyASR runs inside Finch. Whisper receives audio through a local pipe. Finch keeps the last successful transcript in memory. Auto-paste may temporarily use the Windows clipboard. The focus check cannot distinguish every field inside a browser. Review important text before sending it. See [the user guide](README.txt) for details.
 
 ## Build from source
 
-With a Windows x64 Rust toolchain and linker, run these commands from the checkout in PowerShell. Run setup once to download and verify the speech engine and models.
+Use Git with sparse checkout support, Rust with edition 2024 support and a Windows x64 linker. Run these commands in PowerShell. Setup fetches pinned TinyASR sources and verifies the model downloads. If you already have Whisper installed, run just `./setup-tinyasr.ps1` before the first build of this version.
 
 ~~~powershell
 ./setup-engine.ps1
@@ -51,4 +61,4 @@ With a Windows x64 Rust toolchain and linker, run these commands from the checko
 
 After updating the source, run `./build.ps1` again. It runs the tests, embeds the Windows icon and checks startup before replacing the root `Finch.exe`. It verifies the installed file and keeps the previous build at `build/Finch.previous.bak`. Existing shortcuts still work. If Finch was open, finish dictating, close Notes and history, quit the dock and reopen Finch to use the new build.
 
-The Rust code has no external crate dependencies. See [whisper.cpp](engine/engine.txt) and [Whisper](engine/model.txt) for third-party terms.
+The build compiles [TinyASR](https://github.com/dkaraush/tinyasr) directly with rustc. Keep the licenses for [TinyASR and its English pack](engine/tinyasr.txt), [Silero VAD](engine/silero.txt), [whisper.cpp](engine/engine.txt) and [Whisper](engine/model.txt) with the app.
