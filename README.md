@@ -14,6 +14,10 @@ Offline English dictation for Windows x64. Finch records from the default microp
 
 Download [Finch for Windows](https://github.com/Lakshhjain/finch-dictation/releases/latest/download/Finch-Windows-x64.zip), extract the archive and open **Finch.exe** beside the engine folder. The build is unsigned.
 
+### Windows will warn you
+
+Finch isn't code-signed, so Windows will likely show "Windows protected your PC" the first time you run it. Click **More info**, then **Run anyway**. Your browser may also warn when you download it, in which case click **Keep**. Code signing costs money and this is free, so the warnings stay for now.
+
 For ZIP installs, follow **Watch → Custom → Releases** on GitHub for notifications. Keep your custom `vocabulary.txt` when upgrading. For a source checkout, use the in-place update below. Finch does not poll GitHub.
 
 1. Put your cursor in a text field.
