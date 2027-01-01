@@ -1,5 +1,7 @@
-#![windows_subsystem = "windows"]
+// Keep the test runner attached to PowerShell so the build waits for its exit code.
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 mod dock;
+mod formatting;
 mod library;
 mod session;
 mod streaming;
@@ -26,7 +28,7 @@ struct Mic {
     buffers: Box<[[i16; 800]; N]>,
     index: usize,
     pcm: Vec<i16>,
-    level: i32,
+    levels: [i32; 11],
     started: Instant,
 }
 impl Mic {
@@ -37,7 +39,7 @@ impl Mic {
             buffers: Box::new([[0; 800]; N]),
             index: 0,
             pcm: vec![],
-            level: 0,
+            levels: [0; 11],
             started: Instant::now(),
         };
         if waveInOpen(
@@ -76,7 +78,8 @@ impl Mic {
                 break;
             }
             let samples = &self.buffers[self.index][..((*p).used as usize / 2).min(800)];
-            self.level = (peak(samples) / 600).min(12);
+            self.levels.rotate_left(1);
+            self.levels[10] = ((peak(samples) as f32 / 42.0).sqrt() as i32).min(15);
             self.pcm.extend_from_slice(samples);
             self.index = (self.index + 1) % N;
             if !stop && waveInAddBuffer(self.device, p, SIZE) != 0 {
@@ -460,6 +463,10 @@ unsafe fn modifiers() -> bool {
         .any(|&k| GetAsyncKeyState(k) < 0)
 }
 unsafe fn native_edit(h: H, s: &str) -> Option<bool> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongW(w: H, index: i32) -> i32;
+    }
     let mut buf = [0u16; 64];
     let n = GetClassNameW(h, buf.as_mut_ptr(), 64);
     let class = String::from_utf16_lossy(&buf[..n as usize]).to_ascii_lowercase();
@@ -468,6 +475,12 @@ unsafe fn native_edit(h: H, s: &str) -> Option<bool> {
         "edit" | "richedit20w" | "richedit50w" | "richeditd2dpt"
     ) {
         return None;
+    }
+    let style = GetWindowLongW(h, -16);
+    // A read-only control can acknowledge EM_REPLACESEL without inserting.
+    // A single-line edit may silently drop everything after the first CRLF.
+    if style & (0x800 | 0x20) != 0 || (style & 4 == 0 && s.contains(['\r', '\n'])) {
+        return Some(false);
     }
     let mut result = 0;
     // EM_REPLACESEL inserts at the caret and keeps the edit undoable.
@@ -611,6 +624,11 @@ impl App {
                 return send(&keys);
             }
         }
+        // A typed line break can submit a form. Use manual copy if a real
+        // multiline paste is unavailable (e.g. a rich clipboard).
+        if self.last.contains(['\r', '\n']) {
+            return false;
+        }
         let keys: Vec<_> = self
             .last
             .encode_utf16()
@@ -645,6 +663,7 @@ impl App {
             };
             // Save after insertion, once any back-to-back dictations have merged.
             self.save_history();
+            self.feedback(w);
         }
         InvalidateRect(w, 0, 0);
     }
@@ -668,16 +687,81 @@ struct App {
     note: bool,
     last_note: Option<std::path::PathBuf>,
     note_key: &'static str,
-    over_note: bool,
+    hover_row: usize,
+    library_key: &'static str,
     drawn: Option<u8>,
     hover_blocked: bool,
     hover_until: Option<Instant>,
     outside_since: Option<Instant>,
     tidy: bool,
     manual: bool,
-    ticks: i32,
+    show_preview: bool,
+    spoken_commands: bool,
+    caption: String,
+    paused_at: Option<Instant>,
+    notice: Option<Instant>,
 }
 impl App {
+    fn elapsed(&self, m: &Mic) -> Duration {
+        self.paused_at
+            .unwrap_or_else(Instant::now)
+            .saturating_duration_since(m.started)
+    }
+    unsafe fn feedback(&mut self, w: H) {
+        let seconds = match self.status {
+            "Ready to copy" | "Clipboard busy" | "History save failed" => 5,
+            "Note saved" | "Check microphone" | "Mic disconnected" | "Settings error" => 3,
+            "Copied" => 1,
+            _ => return,
+        };
+        self.notice = Some(Instant::now() + Duration::from_secs(seconds));
+        SetTimer(w, 6, seconds as u32 * 1000, 0);
+    }
+    unsafe fn dismiss_notice(&mut self, w: H) {
+        self.notice = None;
+        KillTimer(w, 6);
+    }
+    unsafe fn copy_last(&mut self, w: H) {
+        if !self.last.is_empty() {
+            self.status = if copy(w, &self.last) {
+                "Copied"
+            } else {
+                "Clipboard busy"
+            };
+            self.feedback(w);
+        }
+    }
+    unsafe fn pause_or_resume(&mut self, w: H) {
+        if self.held {
+            return;
+        }
+        let Some(m) = &mut self.mic else {
+            return;
+        };
+        if let Some(since) = self.paused_at {
+            if waveInStart(m.device) != 0 {
+                // Keep everything captured so far even if the device disappeared.
+                self.toggle(w);
+                return;
+            }
+            m.started += since.elapsed();
+            self.paused_at = None;
+            self.status = if self.note { "Voice note" } else { "Listening" };
+            SetTimer(w, 1, 40, 0);
+        } else {
+            if waveInStop(m.device) != 0 || !m.drain(false) {
+                self.toggle(w);
+                return;
+            }
+            self.paused_at = Some(Instant::now());
+            m.levels.fill(0);
+            self.status = "Paused";
+            KillTimer(w, 1);
+            if let Some(session) = &mut self.session {
+                session.advance(m);
+            }
+        }
+    }
     unsafe fn start_hold(&mut self, w: H) {
         if self.mic.is_some() || self.note || self.status == "Discarding" {
             return;
@@ -719,6 +803,9 @@ impl App {
         if self.job.is_some() {
             return;
         }
+        self.dismiss_notice(w);
+        self.caption.clear();
+        self.paused_at = None;
         if let Some(mut mic) = self.mic.take() {
             UnregisterHotKey(w, 2);
             self.held = false;
@@ -744,7 +831,12 @@ impl App {
             match Mic::open() {
                 Ok(m) => {
                     self.masked = false;
-                    self.session = Some(Session::start(self.model, self.tidy, self.note));
+                    self.session = Some(Session::start(
+                        self.model,
+                        self.tidy,
+                        self.note,
+                        self.show_preview,
+                    ));
                     self.mic = Some(m);
                     self.status = if self.note { "Voice note" } else { "Listening" };
                     SetTimer(w, 1, 40, 0);
@@ -752,13 +844,17 @@ impl App {
                 }
                 Err(_) => {
                     self.note = false;
-                    self.status = "Check microphone"
+                    self.status = "Check microphone";
+                    self.feedback(w);
                 }
             }
         }
         InvalidateRect(w, 0, 0);
     }
     unsafe fn cancel(&mut self, w: H) {
+        self.caption.clear();
+        self.paused_at = None;
+        self.dismiss_notice(w);
         if self.job.is_some() {
             self.status = "Discarding";
             return;
@@ -777,7 +873,9 @@ impl App {
         InvalidateRect(w, 0, 0);
     }
     unsafe fn tick(&mut self, w: H) {
-        self.ticks = self.ticks.wrapping_add(1);
+        if self.paused_at.is_some() {
+            return;
+        }
         if let Some(m) = &mut self.mic {
             if self.held
                 && self
@@ -802,19 +900,20 @@ impl App {
             }
             if !m.drain(false) {
                 self.cancel(w);
-                self.status = "Mic disconnected"
+                self.status = "Mic disconnected";
+                self.feedback(w);
             } else if m.started.elapsed() >= Duration::from_secs(if self.note { 900 } else { 90 }) {
                 self.toggle(w)
             } else if let Some(session) = &mut self.session {
                 session.advance(m);
+                if let Some(update) = session.preview.as_ref().and_then(session::Preview::take) {
+                    self.caption = update;
+                }
             }
         } else if let Some(rx) = &self.job {
             let result = match rx.try_recv() {
                 Ok(r) => r,
-                Err(mpsc::TryRecvError::Empty) => {
-                    InvalidateRect(w, 0, 0);
-                    return;
-                }
+                Err(mpsc::TryRecvError::Empty) => return,
                 Err(_) => Err("Engine stopped"),
             };
             self.job = None;
@@ -827,7 +926,11 @@ impl App {
             }
             match result {
                 Ok(text) => {
-                    self.last = text;
+                    self.last = if self.spoken_commands {
+                        formatting::spoken(&text)
+                    } else {
+                        text
+                    };
                     if was_note {
                         match session::save_note(&self.last) {
                             Ok(path) => {
@@ -843,7 +946,9 @@ impl App {
                     } else {
                         self.wait = 50;
                         self.finish(w);
+                        return;
                     }
+                    self.feedback(w);
                 }
                 Err(e) => self.status = e,
             }
@@ -875,90 +980,108 @@ impl App {
                 Model::Tiny => "tiny",
                 Model::Small => "small",
             };
-            if std::fs::write(path, format!("{} {} {}", model, self.tidy, self.manual)).is_err() {
+            if std::fs::write(
+                path,
+                format!(
+                    "{} {} {} {} {}",
+                    model, self.tidy, self.manual, self.show_preview, self.spoken_commands
+                ),
+            )
+            .is_err()
+            {
                 self.status = "Settings error";
             }
         } else if let Ok(value) = std::fs::read_to_string(path) {
-            let mut items = value.split_whitespace();
-            self.model = match items.next() {
-                Some("base") => Model::Base,
-                Some("tinyasr") => Model::TinyAsr,
-                Some("tiny") => Model::Tiny,
-                Some("small") => Model::Small,
-                _ => Model::Auto,
-            };
-            self.tidy = items.next() != Some("false");
-            self.manual = items.next() == Some("true");
+            self.load_preferences(&value);
         }
+    }
+    fn load_preferences(&mut self, value: &str) {
+        let mut items = value.split_whitespace();
+        self.model = match items.next() {
+            Some("base") => Model::Base,
+            Some("tinyasr") => Model::TinyAsr,
+            Some("tiny") => Model::Tiny,
+            Some("small") => Model::Small,
+            _ => Model::Auto,
+        };
+        self.tidy = items.next() != Some("false");
+        self.manual = items.next() == Some("true");
+        self.show_preview = items.next() == Some("true");
+        self.spoken_commands = items.next() == Some("true");
     }
     unsafe fn menu(&mut self, w: H) {
         if self.wait > 0 {
             return;
         }
+        self.dismiss_notice(w);
         let menu = CreatePopupMenu();
-        AppendMenuW(menu, 1, 0, wide(self.status).as_ptr());
-        AppendMenuW(menu, 0x800, 0, wide("").as_ptr());
-        for (id, label, flag) in [
-            (16, "Notes and history", 0),
-            (17, "Save dictation history", 8 * library::enabled() as u32),
-            (0, "", 0x800),
-            (
-                1,
-                "Copy last transcript",
-                if self.last.is_empty() { 1 } else { 0 },
-            ),
-            (15, "Open last note", self.last_note.is_none() as u32),
-            (12, "Open notes folder", 0),
-            (13, "Start voice note", 0),
-            (0, "", 0x800),
-            (2, "Remove um and uh", 8 * self.tidy as u32),
-            (3, "Auto-paste at cursor", 8 * (!self.manual) as u32),
-            (4, "Show last transcript", self.last.is_empty() as u32),
-            (5, "Clear in-memory transcript", 0),
-            (
-                14,
-                "Auto · TinyASR + Whisper",
-                8 * (self.model == Model::Auto) as u32,
-            ),
-            (
-                18,
-                "TinyASR only · streaming",
-                8 * (self.model == Model::TinyAsr) as u32,
-            ),
-            (
-                11,
-                "Whisper Small · accuracy",
-                8 * (self.model == Model::Small) as u32,
-            ),
-            (
-                8,
-                "Whisper Base · balanced",
-                8 * (self.model == Model::Base) as u32,
-            ),
-            (
-                9,
-                "Whisper Tiny · lightweight",
-                8 * (self.model == Model::Tiny) as u32,
-            ),
-            (10, "Names and corrections", 0),
-            (0, "", 0x800),
-            (6, "How to use Finch", 0),
-            (7, "Quit Finch", 0),
+        let engines = CreatePopupMenu();
+        let transcripts = CreatePopupMenu();
+        let add = |menu, id, title: &str, flags| {
+            AppendMenuW(menu, flags, id, wide(title).as_ptr());
+        };
+        let check = |on: bool| if on { 8 } else { 0 };
+        let unavailable = self.last.is_empty() as u32;
+        for (id, model, label) in [
+            (14, Model::Auto, "Auto  ·  TinyASR + Whisper"),
+            (18, Model::TinyAsr, "TinyASR  ·  Streaming"),
+            (11, Model::Small, "Whisper Small  ·  Accuracy"),
+            (8, Model::Base, "Whisper Base  ·  Balanced"),
+            (9, Model::Tiny, "Whisper Tiny  ·  Lightweight"),
         ] {
-            AppendMenuW(menu, flag, id, wide(label).as_ptr());
+            add(engines, id, label, check(model == self.model));
         }
+        add(transcripts, 4, "Show last transcript", unavailable);
+        add(transcripts, 5, "Clear in-memory transcript", unavailable);
+        add(transcripts, 0, "", 0x800);
+        add(
+            transcripts,
+            15,
+            "Open last note",
+            self.last_note.is_none() as u32,
+        );
+        add(transcripts, 12, "Open notes folder", 0);
+        add(menu, 0, self.status, 1);
+        add(menu, 0, "", 0x800);
+        add(
+            menu,
+            16,
+            &format!("Notes and history\t{}", self.library_key),
+            0,
+        );
+        add(menu, 13, &format!("Start voice note\t{}", self.note_key), 0);
+        add(menu, 1, "Copy last transcript", unavailable);
+        add(menu, transcripts as usize, "Transcripts and files", 0x10);
+        add(menu, 0, "", 0x800);
+        add(menu, 19, "Live preview on dock", check(self.show_preview));
+        add(
+            menu,
+            20,
+            "Spoken punctuation and line breaks",
+            check(self.spoken_commands),
+        );
+        add(menu, 3, "Auto-paste at cursor", check(!self.manual));
+        add(menu, 2, "Remove um and uh", check(self.tidy));
+        add(
+            menu,
+            17,
+            "Save dictation history",
+            check(library::enabled()),
+        );
+        add(menu, 0, "", 0x800);
+        add(menu, engines as usize, "Speech engine", 0x10);
+        add(menu, 10, "Names and corrections", 0);
+        add(menu, 6, "How to use Finch", 0);
+        add(menu, 0, "", 0x800);
+        add(menu, 7, "Quit Finch", 0);
         let mut pt = [0; 2];
         GetCursorPos(&mut pt);
         let id = TrackPopupMenu(menu, 0x122, pt[0], pt[1], 0, w, 0);
         DestroyMenu(menu);
         match id {
-            1 => {
-                self.status = if copy(w, &self.last) {
-                    "Copied"
-                } else {
-                    "Clipboard busy"
-                }
-            }
+            1 => self.copy_last(w),
+            19 => self.show_preview = !self.show_preview,
+            20 => self.spoken_commands = !self.spoken_commands,
             2 => self.tidy = !self.tidy,
             3 => self.manual = !self.manual,
             4 => {
@@ -1009,7 +1132,10 @@ impl App {
                     "Hold left Alt to speak. Release to paste at the cursor. Press Esc to discard. Maximum 90 seconds.\n\n",
                     "Right-click the tab to choose an engine. Auto streams dictation with TinyASR and uses Whisper for backup and voice notes. TinyASR only streams both.\n\n",
                     "Hover over the tab and click the note icon to record up to 15 minutes. Click stop to save a text note locally.\n\n",
-                    "Turn off auto-paste to copy manually. Open Notes and history to search saved text or pause history."
+                    "Use Pause and Resume during hands-free dictation or a note. Turn on Live preview on dock to see words while speaking. Only finished text is inserted.\n\n",
+                    "With spoken punctuation on, say comma, full stop, question mark, exclamation mark, new line or new paragraph.\n\n",
+                    "Click Ready to copy if the target changed or auto-paste is off. In Notes and history you can pin entries or edit a copy as a new note."
+
                 );
                 MessageBoxW(
                     w,
@@ -1024,8 +1150,11 @@ impl App {
             }
             _ => {}
         }
-        if matches!(id, 2 | 3 | 8 | 9 | 11 | 14 | 18) {
+        if matches!(id, 2 | 3 | 8 | 9 | 11 | 14 | 18 | 19 | 20) {
             self.preferences(true);
+            if self.status == "Settings error" {
+                self.feedback(w);
+            }
         }
         InvalidateRect(w, 0, 0);
     }
@@ -1148,17 +1277,28 @@ unsafe extern "system" fn proc(w: H, msg: u32, x: usize, y: H) -> H {
                 _ => return 0,
             },
             0x200 => {
-                if a.hover_blocked || a.mic.is_some() || a.job.is_some() || a.wait > 0 {
+                if a.hover_blocked
+                    || a.notice.is_some()
+                    || a.mic.is_some()
+                    || a.job.is_some()
+                    || a.wait > 0
+                {
                     return 0;
                 }
-                let note = (y >> 16) as i16 >= 68;
-                a.hover_until = Some(Instant::now() + Duration::from_secs(2));
+                let row = dock::row((y >> 16) as i16 as i32);
+                a.hover_until = Some(Instant::now() + Duration::from_secs(4));
                 a.outside_since = None;
-                if a.hover && note == a.over_note {
+                if a.hover && row == a.hover_row {
                     return 0;
                 }
                 a.hover = true;
-                a.over_note = note;
+                a.hover_row = row;
+            }
+            0x113 if x == 6 => {
+                if !a.notice.is_some_and(|until| Instant::now() >= until) {
+                    return 0;
+                }
+                a.dismiss_notice(w);
             }
             0x113 if x == 5 => {
                 if (a.hover || a.hover_blocked) && a.mic.is_none() {
@@ -1221,8 +1361,20 @@ unsafe extern "system" fn proc(w: H, msg: u32, x: usize, y: H) -> H {
                     library::open(w);
                 }
             }
-            0x201 if a.note_hit((y >> 16) as i32) => a.note_action(w),
-
+            0x201 if a.notice.is_some() => {
+                a.dismiss_notice(w);
+                match a.status {
+                    "Ready to copy" | "Clipboard busy" | "History save failed" => a.copy_last(w),
+                    "Note saved" => a.open_note(),
+                    _ => {}
+                }
+            }
+            0x201 if a.mic.is_some() && !a.held && dock::pause_hit(y) => a.pause_or_resume(w),
+            0x201 if a.hover => match dock::row((y >> 16) as i16 as i32) {
+                1 => a.note_action(w),
+                2 => library::open(w),
+                _ => a.toggle(w),
+            },
             0x205 => {
                 if a.mic.is_some() || a.job.is_some() {
                     a.cancel(w)
@@ -1318,7 +1470,11 @@ fn main() {
         let mut hook = 0;
         if !probe {
             RegisterHotKey(w, 1, 0x4003, 32);
-            RegisterHotKey(w, 4, 0x4009, 72);
+            let library_key = if RegisterHotKey(w, 4, 0x4009, 72) != 0 {
+                "Win+Alt+H"
+            } else {
+                "Click"
+            };
             let note_key = if RegisterHotKey(w, 3, 0x4009, 77) != 0 {
                 "Win+Alt+M"
             } else if RegisterHotKey(w, 3, 0x4009, 78) != 0 {
@@ -1329,11 +1485,13 @@ fn main() {
             STATE.with(|state| {
                 let mut a = state.borrow_mut();
                 a.note_key = note_key;
+                a.library_key = library_key;
                 a.preferences(false);
             });
             WINDOW.set(w);
             hook = SetWindowsHookExW(13, alt_hook, instance, 0);
-            SetTimer(w, 5, 32, 0);
+            // The hook handles the normal path. Poll more often only as a fallback.
+            SetTimer(w, 5, if hook == 0 { 32 } else { 120 }, 0);
         }
         ShowWindow(w, 4);
         if probe {
@@ -1362,6 +1520,16 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn old_preferences_keep_preview_private() {
+        let mut app = App::default();
+        app.load_preferences("small false true");
+        assert!(!app.spoken_commands);
+        assert!(app.manual && !app.tidy && app.model == Model::Small && !app.show_preview);
+        app.load_preferences("tinyasr true false true true");
+        assert!(app.spoken_commands);
+        assert!(app.show_preview && !app.manual && app.tidy && app.model == Model::TinyAsr);
+    }
     #[test]
     fn back_to_back_and_names() {
         assert_eq!(
@@ -1427,6 +1595,7 @@ fn insertion_and_selection() {
             0,
         );
         assert_ne!(edit, 0);
+        assert_eq!(native_edit(edit, "first\r\nsecond"), Some(false));
         let mut result = 0;
         let mut buf = [0u16; 64];
         for (end, s, expected) in [(1, "hello", "ahellob"), (6, "café", "acaféb")] {
@@ -1488,7 +1657,7 @@ fn release_cancel_and_error_collapse_actual_region() {
                     buffers: Box::new([[0; 800]; N]),
                     index: 0,
                     pcm: vec![],
-                    level: 0,
+                    levels: [0; 11],
                     started: Instant::now(),
                 });
                 a.held = true;

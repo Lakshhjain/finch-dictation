@@ -24,11 +24,17 @@ For ZIP installs, follow **Watch → Custom → Releases** on GitHub for notific
 2. Hold **left Alt** while speaking. Release it to stop and paste.
 3. Keep the same field focused while Finch transcribes.
 
-Hover over the slim right tab to reveal the microphone. Click to toggle recording or use **Ctrl + Alt + Space**. Right-click to cancel during recording or open settings while idle. Settings persist across restarts. If you previously chose a Whisper model, select Auto to try streaming.
+Hover over the slim right tab to choose **Dictate**, **Voice note**, or **Library**. For hands-free dictation, click **Dictate** or press **Ctrl + Alt + Space**. Use the pause button to take a break and the square to finish. Paused time does not count toward the recording limit. Right-click to cancel during recording or open settings while idle. Settings persist across restarts. If you previously chose a Whisper model, select Auto to try streaming.
+
+### Recording controls in the source build
+
+- Right-click and enable **Live preview on dock** to see recent words while speaking. TinyASR revises its preview as it listens. Whisper updates after a segment finishes. Only the finished transcript is inserted or saved.
+- Enable **Spoken punctuation and line breaks** to say “comma”, “full stop”, “question mark”, “exclamation mark”, “exclamation point”, “new line”, or “new paragraph”. For example, “First item new line second item” becomes two lines. Leave it off when discussing those phrases literally.
+- Both settings start off. If auto-paste is off or your focus changes, click **Copy text** on the dock. The right-click menu also keeps **Copy last transcript** available.
 
 ### Choose an engine
 
-| Right-click menu | Dictation | Voice notes |
+| Speech engine menu | Dictation | Voice notes |
 | --- | --- | --- |
 | **Auto · TinyASR + Whisper** (default) | TinyASR, with Whisper Base as backup | Whisper Small or Base based on CPU load |
 | **TinyASR only · streaming** | TinyASR | TinyASR |
@@ -40,11 +46,21 @@ Use **Names and corrections** to save names or terms, one per line. Add a rule l
 
 ## Voice notes
 
-Click the lower button or press **Win + Alt + M**. If that shortcut is busy, hover for the available shortcut. Record up to 15 minutes from the default microphone. Stop to save a text note, or press Esc to discard. Use **Open notes folder** to find saved text under %LOCALAPPDATA%\Finch\Notes.
+Choose **Voice note** or press **Win + Alt + M**. If that shortcut is busy, hover for the available shortcut. Record up to 15 minutes from the default microphone. Stop to save a text note, or press Esc to discard. Use **Open notes folder** to find saved text under %LOCALAPPDATA%\Finch\Notes.
 
 ## Notes and history
 
-Right-click the tab and choose **Notes and history**, press **Win + Alt + H** if available, or run Finch again while the dock is open. You can also start only the library with `Finch.exe --library`. Browse notes and dictations newest first, search with **Ctrl + F**, or select an entry to copy or delete it. Closing the library releases its memory and leaves the dock running.
+Right-click the tab and choose **Notes and history**, press **Win + Alt + H** if available, or run Finch again while the dock is open. You can also start only the library with `Finch.exe --library`. Browse notes and dictations newest first. Search with **Ctrl + F** using words in any order, including the date. Press **Enter** in the search box to move to the results, then **Enter** again to copy the selected text. Closing the library releases its memory and leaves the dock running.
+
+| In the library | Shortcut |
+| --- | --- |
+| Pin or unpin the selected entry | **Ctrl + P** |
+| Write a new note | **Ctrl + N** |
+| Edit the selected transcript as a new note | **Ctrl + E** |
+| Save the draft | **Ctrl + S** |
+| Cancel editing | **Esc** |
+
+The **Pinned** tab keeps your shortcuts together. Pins are empty markers on this PC. **Edit copy** preserves the original, and incoming dictations leave an open draft alone. Save before closing.
 
 New dictations are saved by default as plain text in `%LOCALAPPDATA%\Finch\History`. Click **History on** to pause saving. This setting persists and leaves existing files and voice notes alone. Deleting a voice note removes its original text file. Earlier versions did not save ordinary dictations.
 

@@ -1,6 +1,6 @@
 //! One English TinyASR session per recording. Only final words reach the paste path.
 use super::*;
-use session::Part;
+use session::{Part, Preview};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
@@ -58,9 +58,29 @@ fn models() -> Result<Arc<Models>, &'static str> {
     Ok(m)
 }
 
-fn collect(text: &mut String, events: Vec<Event>) {
+fn append(text: &mut String, words: impl IntoIterator<Item = tinyasr::Word>) {
+    for word in words {
+        if !word.join && !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(&word.text);
+    }
+}
+
+fn collect(text: &mut String, events: Vec<Event>, preview: Option<&Preview>) {
     for event in events {
         let words = match event {
+            Event::Partial { open, tail } => {
+                if let Some(slot) = preview {
+                    // Only the dock sees tentative words. The next partial
+                    // replaces them even if the engine retracts everything.
+                    let at = text.char_indices().rev().nth(119).map_or(0, |(i, _)| i);
+                    let mut draft = text[at..].to_owned();
+                    append(&mut draft, open.into_iter().chain(tail));
+                    slot.publish(&draft);
+                }
+                continue;
+            }
             Event::Commit(words) => words,
             Event::Replace(words) => {
                 text.clear();
@@ -68,16 +88,20 @@ fn collect(text: &mut String, events: Vec<Event>) {
             }
             _ => continue,
         };
-        for word in words {
-            if !word.join && !text.is_empty() {
-                text.push(' ');
-            }
-            text.push_str(&word.text);
+        append(text, words);
+        if let Some(slot) = preview {
+            slot.publish(text);
         }
     }
 }
 
-pub fn run(rx: mpsc::Receiver<Part>, stop: &AtomicBool, tidy: bool, hybrid: bool) -> Reply {
+pub fn run(
+    rx: mpsc::Receiver<Part>,
+    stop: &AtomicBool,
+    tidy: bool,
+    hybrid: bool,
+    preview: Option<&Preview>,
+) -> Reply {
     let rules = vocabulary();
     let loaded = models();
     let mut decoder = loaded.as_ref().ok().and_then(|m| {
@@ -112,7 +136,7 @@ pub fn run(rx: mpsc::Receiver<Part>, stop: &AtomicBool, tidy: bool, hybrid: bool
                 if let Some(s) = &mut decoder {
                     samples.clear();
                     samples.extend(pcm.iter().map(|&x| x as f32 / 32768.0));
-                    collect(&mut text, s.push(&samples));
+                    collect(&mut text, s.push(&samples), preview);
                 }
             }
             Part::Finish => break,
@@ -120,7 +144,7 @@ pub fn run(rx: mpsc::Receiver<Part>, stop: &AtomicBool, tidy: bool, hybrid: bool
         }
     }
     if let Some(s) = &mut decoder {
-        collect(&mut text, s.finish());
+        collect(&mut text, s.finish(), None);
     }
     if hybrid && text.trim().is_empty() && session::prepare(&backup).is_some() {
         return Session::retry(&backup, tidy);
@@ -142,14 +166,15 @@ mod tests {
             return;
         }
         for model in [Model::TinyAsr, Model::Auto] {
-            let mut recording = Session::start(model, true, false);
+            let mut recording = Session::start(model, true, false, false);
+            assert!(recording.preview.is_none());
             let mut mic = Mic {
                 device: 0,
                 headers: Box::default(),
                 buffers: Box::new([[0; 800]; N]),
                 index: 0,
                 pcm: vec![0; 16000],
-                level: 0,
+                levels: [0; 11],
                 started: Instant::now(),
             };
             recording.advance(&mut mic);
@@ -163,7 +188,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         tx.send(Part::Finish).unwrap();
         assert_eq!(
-            run(rx, &AtomicBool::new(true), true, true),
+            run(rx, &AtomicBool::new(true), true, true, None),
             Err("Cancelled")
         );
     }
@@ -174,6 +199,32 @@ mod tests {
             end: 0.,
             join,
         }
+    }
+    #[test]
+    fn previews_replace_instead_of_accumulating() {
+        let slot = Preview::default();
+        let mut text = String::from("Hello");
+        let partial = |s| Event::Partial {
+            open: vec![word("from", false)],
+            tail: vec![word(s, false), word("!", true)],
+        };
+        collect(
+            &mut text,
+            vec![partial("French"), partial("Finch")],
+            Some(&slot),
+        );
+        assert_eq!(slot.take().as_deref(), Some("Hello from Finch!"));
+        assert_eq!(slot.take(), None);
+        assert_eq!(text, "Hello");
+        collect(
+            &mut text,
+            vec![Event::Replace(vec![word("Final.", false)])],
+            Some(&slot),
+        );
+        assert_eq!(text, "Final.");
+        assert_eq!(slot.take().as_deref(), Some("Final."));
+        slot.publish(&"🪶".repeat(500));
+        assert_eq!(slot.take().unwrap(), "🪶".repeat(120));
     }
     #[test]
     fn commits_only_and_vocabulary() {
@@ -187,13 +238,19 @@ mod tests {
                 },
                 Event::Commit(vec![word("Hello", false)]),
             ],
+            None,
         );
         collect(
             &mut t,
             vec![Event::Commit(vec![word("there", false), word("!", true)])],
+            None,
         );
         assert_eq!(t, "Hello there!");
-        collect(&mut t, vec![Event::Replace(vec![word("Updated", false)])]);
+        collect(
+            &mut t,
+            vec![Event::Replace(vec![word("Updated", false)])],
+            None,
+        );
         assert_eq!(t, "Updated");
         assert_eq!(
             spellings("# ignore\nFinch\nfin sh => Finch\n# Corrections only\na => b"),

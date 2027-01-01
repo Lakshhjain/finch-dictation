@@ -7,7 +7,10 @@ Look for a slim tab halfway down the right edge of the primary screen.
 2. Hold left Alt while speaking English. Release to stop and paste.
 3. Keep the same field focused until Finch finishes.
 
-Hover over the tab to reveal the microphone and voice note buttons. Click to toggle, or use Ctrl + Alt + Space.
+Hover over the tab and choose Dictate, Voice note or Library.
+For hands-free dictation use Dictate or Ctrl + Alt + Space.
+Click Pause to take a break and Resume to continue, or the square to finish.
+Pauses do not count against the limit. Hold-to-talk finishes on release.
 Right-click while recording to cancel. Pressing another key during an Alt
 hold discards that recording. Maximum recording time is 90 seconds.
 Release Alt to collapse the tab while text is processed. Right-click the idle tab for status, settings, clipboard actions and Quit.
@@ -25,12 +28,21 @@ Rules apply to every matching phrase. Save the file before dictating.
 The file stays next to Finch.exe. Model loading starts during speech.
 
 Auto-paste at cursor is on by default. Turn it off for manual review.
+Click Copy text on the dock when the result is ready, or choose Copy last
+transcript from the menu. A focus change can also trigger manual copy.
+
+Two optional settings start off. Live preview on dock shows recent words
+while recording. TinyASR revises tentative words. Whisper updates after a
+segment. Only finished text reaches the target or saved files.
+Spoken punctuation and line breaks recognizes comma, full stop, question
+mark, exclamation mark, exclamation point, new line and new paragraph.
+Leave it off to dictate those phrases literally.
 The filler filter drops standalone um, uh, umm and uhh and capitalizes
 the first ASCII letter when it starts the transcript. Settings persist in %LOCALAPPDATA%\Finch.
 
 VOICE NOTES
 
-Click the lower button or use the shortcut shown on hover. The default is
+Choose Voice note or use the shortcut shown on hover. The default is
 Win + Alt + M with Win + Alt + N as a fallback. Click stop or use the same
 shortcut to finish. Esc cancels. Notes use the default microphone, with a
 15-minute limit. Choose Open last note from the menu, or use Open notes
@@ -41,6 +53,12 @@ NOTES AND HISTORY
 Right-click Finch and select Notes and history, press Win + Alt + H if
 available, or run Finch again while it is open. Finch.exe --library
 opens just the library. Ctrl + F searches, F5 refreshes, Esc closes.
+Search for words in any order. Press Enter in search to go to results.
+Press Enter or Ctrl + C in the list to copy the selected entry.
+Ctrl + P pins or unpins an entry. The Pinned tab shows just those entries.
+Ctrl + N starts a note. Ctrl + E opens a copy of the current entry for
+editing. Ctrl + S saves a new note and leaves the original alone. Esc
+cancels editing. Save before closing. A refresh will not replace your draft.
 Click History on to pause saving future dictations. Pausing preserves
 existing files. Delete permanently removes the selected text file
 after confirmation, including the original file for a voice note.
@@ -64,7 +82,7 @@ means Finch sent an edit command, Ctrl+V or Unicode input. Some apps may ignore 
 Use the menu to recover the result. Avoid password fields and terminals.
 Check names, numbers and punctuation. Background noise can cause errors.
 If the mic fails, check Windows microphone permissions for desktop apps
-and the default recording device. If the shortcut is busy, click the microphone.
+and the default recording device. If the shortcut is busy, choose Dictate on the dock.
 If the engine fails, check the engine folder and the Microsoft Visual C++
 x64 runtime. This portable build is unsigned.
 

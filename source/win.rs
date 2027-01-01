@@ -170,6 +170,7 @@ extern "system" {
     pub fn waveInPrepareHeader(h: H, p: *mut Header, n: u32) -> u32;
     pub fn waveInAddBuffer(h: H, p: *mut Header, n: u32) -> u32;
     pub fn waveInStart(h: H) -> u32;
+    pub fn waveInStop(h: H) -> u32;
     pub fn waveInReset(h: H) -> u32;
     pub fn waveInUnprepareHeader(h: H, p: *mut Header, n: u32) -> u32;
     pub fn waveInClose(h: H) -> u32;

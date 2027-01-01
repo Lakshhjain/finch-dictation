@@ -88,10 +88,24 @@ fn error(w: H, s: &str) {
 #[derive(Clone)]
 struct Entry {
     path: PathBuf,
+    pin: PathBuf,
+    pinned: bool,
     note: bool,
     stamp: String,
     preview: String,
     truncated: bool,
+}
+impl Entry {
+    fn toggle_pin(&mut self) -> io::Result<()> {
+        if self.pinned {
+            fs::remove_file(&self.pin)?;
+        } else {
+            fs::create_dir_all(self.pin.parent().unwrap())?;
+            fs::File::create_new(&self.pin)?;
+        }
+        self.pinned = !self.pinned;
+        Ok(())
+    }
 }
 fn date(path: &Path) -> String {
     let name = path.file_stem().unwrap_or_default().to_string_lossy();
@@ -155,7 +169,14 @@ fn scan(root: &Path) -> io::Result<Vec<Entry>> {
             } else {
                 "Unavailable".into()
             };
+            let pin = root
+                .join("Pins")
+                .join(folder)
+                .join(item.file_name())
+                .with_extension("pin");
             rows.push(Entry {
+                pinned: pin.is_file(),
+                pin,
                 stamp: date(&path),
                 path,
                 note,
@@ -168,17 +189,26 @@ fn scan(root: &Path) -> io::Result<Vec<Entry>> {
     Ok(rows)
 }
 fn filtered(rows: &[Entry], tab: usize, q: &str) -> Vec<usize> {
-    let term = q.trim().to_lowercase();
+    let query = q.to_lowercase();
+    let terms: Vec<_> = query.split_whitespace().collect();
     rows.iter()
         .enumerate()
         .filter(|(_, e)| {
-            (tab == 0 || tab == 1 + e.note as usize)
-                && (term.is_empty()
-                    || e.stamp.to_lowercase().contains(&term)
-                    || e.preview.to_lowercase().contains(&term)
-                    || e.truncated
-                        && fs::read_to_string(&e.path)
-                            .is_ok_and(|t| t.to_lowercase().contains(&term)))
+            if !(tab == 0 || tab == 1 + e.note as usize || (tab == 3 && e.pinned)) {
+                return false;
+            }
+            if terms.is_empty() {
+                return true;
+            }
+            let stamp = e.stamp.to_lowercase();
+            let matches = |s: &str| {
+                terms
+                    .iter()
+                    .all(|&term| stamp.contains(term) || s.contains(term))
+            };
+            matches(&e.preview.to_lowercase())
+                || (e.truncated
+                    && fs::read_to_string(&e.path).is_ok_and(|t| matches(&t.to_lowercase())))
         })
         .map(|(i, _)| i)
         .collect()
@@ -196,6 +226,8 @@ extern "system" {
     fn GetFocus() -> H;
     fn ShowScrollBar(w: H, bar: i32, show: i32) -> i32;
     fn EnableWindow(w: H, on: i32) -> i32;
+    fn IsWindowEnabled(w: H) -> i32;
+    fn IsWindowVisible(w: H) -> i32;
     fn SendMessageW(w: H, m: u32, a: usize, b: H) -> H;
     fn TranslateMessage(msg: *const u64) -> i32;
     fn GetDpiForWindow(w: H) -> u32;
@@ -236,15 +268,15 @@ struct Draw {
     r: Rect,
     data: usize,
 }
-const BG: u32 = 0x191714;
-const PANEL: u32 = 0x25211E;
-const FIELD: u32 = 0x302C28;
-const LINE: u32 = 0x3E3833;
+const BG: u32 = 0x100f0e;
+const PANEL: u32 = 0x1b1917;
+const FIELD: u32 = 0x272522;
+const LINE: u32 = 0x373430;
 const WHITE: u32 = 0xF4F6F5;
 const DIM: u32 = 0xBDB4A9;
 const MINT: u32 = 0xB6F974;
 const LILAC: u32 = 0xFFD0BC;
-const SELECT: u32 = 0x393931;
+const SELECT: u32 = 0x252f1c;
 const SEARCH: usize = 1;
 const LIST: usize = 2;
 const BODY: usize = 3;
@@ -255,24 +287,43 @@ const COPY: usize = 7;
 const DELETE: usize = 8;
 const TOGGLE: usize = 9;
 const RELOAD: usize = 10;
-const LABELS: [&str; 11] = [
+const PINNED: usize = 11;
+const PIN: usize = 12;
+const EDIT: usize = 13;
+const NEW: usize = 14;
+const TABS: [usize; 4] = [ALL, DICT, NOTES, PINNED];
+const ORDER: [usize; 14] = [
+    SEARCH, ALL, DICT, NOTES, PINNED, LIST, PIN, BODY, EDIT, COPY, DELETE, NEW, TOGGLE, RELOAD,
+];
+const LABELS: [&str; 15] = [
     "",
     "Search notes and dictations",
     "Saved entries",
     "Transcript",
     "All",
     "Dictations",
-    "Voice notes",
+    "Notes",
     "Copy text",
     "Delete",
     "Save history",
     "Refresh",
+    "Pinned",
+    "Pin",
+    "Edit copy",
+    "+  New note",
 ];
+#[derive(PartialEq, Default)]
+enum Mode {
+    #[default]
+    Read,
+    New,
+    EditCopy,
+}
 #[derive(Default)]
 struct Library {
     w: H,
     logo: H,
-    controls: [H; 11],
+    controls: [H; LABELS.len()],
     fonts: [H; 5],
     brushes: [H; 3],
     dpi: i32,
@@ -285,6 +336,8 @@ struct Library {
     saving: bool,
     copied: bool,
     failure: bool,
+    mode: Mode,
+    readable: bool,
 }
 thread_local! {static UI:RefCell<Library>=RefCell::new(Library::default());}
 fn area(w: H) -> Rect {
@@ -298,6 +351,21 @@ fn set(h: H, t: &str) {
     unsafe {
         SetWindowTextW(h, wide(t).as_ptr());
     }
+}
+fn windows_text(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+unsafe fn read_control(h: H) -> Option<String> {
+    let n = SendMessageW(h, 14, 0, 0);
+    if !(0..=16_000_000).contains(&n) {
+        return None;
+    }
+    let mut buf = vec![0; n as usize + 1];
+    let got = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32);
+    if got as H != n {
+        return None;
+    }
+    String::from_utf16(&buf[..got as usize]).ok()
 }
 fn repaint(h: H) {
     if h != 0 {
@@ -358,13 +426,11 @@ impl Library {
             CreateSolidBrush(PANEL),
             CreateSolidBrush(BG),
         ];
-        for id in [
-            SEARCH, ALL, DICT, NOTES, LIST, BODY, COPY, DELETE, TOGGLE, RELOAD,
-        ] {
+        for id in ORDER {
             let (class, style) = match id {
                 SEARCH => ("EDIT", 0x80),
                 LIST => ("LISTBOX", 0x0020_2111), // vertical scroll, no-data, fixed owner draw
-                BODY => ("EDIT", 0x0020_0844),    // read-only multiline
+                BODY => ("EDIT", 0x0020_0944),    // multiline, read-only until editing a copy
                 _ => ("BUTTON", 11),
             };
             let h = CreateWindowExW(
@@ -390,6 +456,7 @@ impl Library {
             );
         }
         SendMessageW(self.controls[SEARCH], 0xc5, 240, 0);
+        SendMessageW(self.controls[BODY], 0xc5, 16_000_000, 0);
         SendMessageW(self.controls[LIST], 0x1a0, 0, self.px(82) as H);
         self.saving = enabled();
         self.layout();
@@ -409,14 +476,19 @@ impl Library {
             );
         };
         place(SEARCH, 113, 88, split - 186, 24);
-        place(ALL, 20, 131, 60, 34);
-        place(DICT, 86, 131, 105, 34);
-        place(NOTES, 197, 131, 115, 34);
+        let unit = (split - 35) / 12;
+        place(ALL, 20, 131, unit * 2, 34);
+        place(DICT, 25 + unit * 2, 131, unit * 4, 34);
+        place(NOTES, 30 + unit * 6, 131, unit * 3, 34);
+        place(PINNED, 35 + unit * 9, 131, split - 35 - unit * 9, 34);
         place(LIST, 16, 180, split - 16, height - 235);
         place(BODY, split + 48, 182, right - split - 72, height - 310);
         place(COPY, right - 134, height - 104, 110, 39);
+        place(EDIT, right - 248, height - 104, 104, 39);
         place(DELETE, split + 44, height - 104, 88, 39);
-        place(TOGGLE, right - 173, 18, 173, 37);
+        place(PIN, right - 116, 96, 92, 34);
+        place(NEW, right - 127, 18, 127, 38);
+        place(TOGGLE, right - 300, 18, 163, 38);
         place(RELOAD, right - 92, height - 44, 92, 32);
         self.scrollbar();
         for &control in &self.controls[1..] {
@@ -430,6 +502,9 @@ impl Library {
         ShowScrollBar(body, 1, (lines * self.px(24) > area(body).b) as i32);
     }
     unsafe fn reload(&mut self, keep: bool) {
+        if self.mode != Mode::Read {
+            return;
+        }
         let old = if keep {
             self.selected().map(|e| e.path.clone())
         } else {
@@ -456,7 +531,7 @@ impl Library {
         }
         self.select(pos);
         repaint(list);
-        for id in ALL..=NOTES {
+        for id in TABS {
             repaint(self.controls[id])
         }
     }
@@ -470,8 +545,9 @@ impl Library {
             .transpose()
             .unwrap_or_else(|_| Some("Unable to read this entry. Try Refresh.".into()))
             .unwrap_or_default();
-        set(body, &self.text.replace("\r\n", "\n").replace('\n', "\r\n"));
-        for id in [BODY, COPY, DELETE] {
+        self.readable = valid;
+        set(body, &windows_text(&self.text));
+        for id in [BODY, COPY, DELETE, EDIT, PIN] {
             ShowWindow(
                 self.controls[id],
                 if self.selected.is_some() { 5 } else { 0 },
@@ -479,13 +555,117 @@ impl Library {
         }
         self.scrollbar();
         repaint(body);
-        EnableWindow(self.controls[COPY], valid as i32);
-        EnableWindow(self.controls[DELETE], valid as i32);
-        repaint(self.controls[COPY]);
+        for id in [COPY, DELETE, PIN, EDIT] {
+            EnableWindow(self.controls[id], valid as i32);
+            repaint(self.controls[id]);
+        }
+        set(
+            self.controls[PIN],
+            if self.selected().is_some_and(|e| e.pinned) {
+                "Unpin"
+            } else {
+                "Pin"
+            },
+        );
         repaint(self.w);
     }
 }
 impl Library {
+    unsafe fn start_draft(&mut self, mode: Mode) {
+        if self.mode != Mode::Read || (mode == Mode::EditCopy && !self.readable) {
+            return;
+        }
+        KillTimer(self.w, 1);
+        KillTimer(self.w, 2);
+        self.copied = false;
+        let body = self.controls[BODY];
+        if SendMessageW(body, 0xcf, 0, 0) == 0 {
+            error(self.w, "Unable to open the note editor.");
+            return;
+        }
+        self.mode = mode;
+        if self.mode == Mode::New {
+            set(body, "");
+        }
+        for id in [SEARCH, ALL, DICT, NOTES, PINNED, LIST, NEW, RELOAD] {
+            EnableWindow(self.controls[id], 0);
+        }
+        for id in [PIN, DELETE] {
+            ShowWindow(self.controls[id], 0);
+        }
+        for (id, label) in [(COPY, "Save note"), (EDIT, "Cancel")] {
+            set(self.controls[id], label);
+            EnableWindow(self.controls[id], 1);
+            ShowWindow(self.controls[id], 5);
+        }
+        ShowWindow(body, 5);
+        self.layout();
+        SetFocus(body);
+        SendMessageW(body, 0xb1, usize::MAX, -1);
+        SendMessageW(body, 0xb7, 0, 0);
+    }
+    unsafe fn confirm_discard(&self) -> bool {
+        if self.mode == Mode::Read {
+            return true;
+        }
+        let original = if self.mode == Mode::EditCopy {
+            windows_text(&self.text)
+        } else {
+            String::new()
+        };
+        read_control(self.controls[BODY]).as_ref() == Some(&original)
+            || MessageBoxW(
+                self.w,
+                wide("Discard your unsaved changes?").as_ptr(),
+                wide("Discard draft").as_ptr(),
+                0x134,
+            ) == 6
+    }
+    unsafe fn end_draft(&mut self, save: bool) {
+        let mut select_path = self.selected().map(|e| e.path.clone());
+        if save {
+            let Some(draft) = read_control(self.controls[BODY]) else {
+                error(
+                    self.w,
+                    "Could not read the full draft. Your edits are still here.",
+                );
+                return;
+            };
+            if draft.trim().is_empty() {
+                error(self.w, "Write something before saving the note.");
+                SetFocus(self.controls[BODY]);
+                return;
+            }
+            let Ok(saved) = session::save_note(&draft) else {
+                error(
+                    self.w,
+                    "Could not save this note. Your draft is still open.",
+                );
+                return;
+            };
+            self.tab = 2;
+            self.query.clear();
+            set(self.controls[SEARCH], "");
+            select_path = Some(saved);
+        } else if !self.confirm_discard() {
+            return;
+        }
+        self.mode = Mode::Read;
+        SendMessageW(self.controls[BODY], 0xcf, 1, 0);
+        for id in [SEARCH, ALL, DICT, NOTES, PINNED, LIST, NEW, RELOAD] {
+            EnableWindow(self.controls[id], 1);
+        }
+        for id in [COPY, EDIT] {
+            set(self.controls[id], LABELS[id]);
+        }
+        let result = session::data_dir().and_then(|dir| scan(&dir));
+        self.failure = result.is_err();
+        self.rows = result.unwrap_or_default();
+        self.saving = enabled();
+        self.filter(select_path);
+        self.layout();
+        SetFocus(self.controls[LIST]);
+    }
     unsafe fn label(
         &self,
         dc: H,
@@ -520,7 +700,9 @@ impl Library {
         fill(dc, 0, 0, area.r, area.b, BG);
         DrawIconEx(dc, p(20), p(17), self.logo, p(36), p(36), 0, 0, 3);
         text("Finch", 66, 34, 138, 3, WHITE);
-        text("Library", 145, 36, 255, 2, DIM);
+        fill(dc, p(142), p(25), p(143), p(46), LINE);
+        text("Library", 158, 36, 255, 2, DIM);
+        fill(dc, 0, p(67), area.r, p(67) + 1, LINE);
         card(20, 78, s, 121, FIELD, LINE);
         pill(dc, (p(34), p(92), p(46), p(104), p(12)), FIELD, DIM);
         for n in 0..5 {
@@ -528,31 +710,42 @@ impl Library {
         }
         text("Search", 55, 99, 109, 0, DIM);
         text("Ctrl + F", s - 62, 99, s - 4, 4, DIM);
-        card(s + 20, 78, w - 24, h - 46, PANEL, LINE);
-        if let Some(e) = self.selected() {
-            let tint = if e.note { LILAC } else { MINT };
-            text(
-                if e.note { "Voice note" } else { "Dictation" },
-                s + 46,
-                113,
-                w - 42,
-                3,
-                tint,
-            );
-            let count = self.text.split_whitespace().count();
-            text(
-                &format!(
-                    "{}   ·   {} word{}",
-                    e.stamp,
-                    count,
-                    if count == 1 { "" } else { "s" }
-                ),
-                s + 47,
-                146,
-                w - 40,
-                0,
-                DIM,
-            );
+        let draft = self.mode != Mode::Read;
+        card(
+            s + 20,
+            78,
+            w - 24,
+            h - 46,
+            PANEL,
+            if draft { 0x61744c } else { LINE },
+        );
+        if draft || self.selected().is_some() {
+            let (title, subtitle, tint) = if draft {
+                if self.mode == Mode::New {
+                    ("New note", "Ctrl + S to save on this PC".to_owned(), LILAC)
+                } else {
+                    (
+                        "Edit a copy",
+                        "Saves a new note. The original stays unchanged.".to_owned(),
+                        LILAC,
+                    )
+                }
+            } else {
+                let e = self.selected().unwrap();
+                let count = self.text.split_whitespace().count();
+                (
+                    if e.note { "Note" } else { "Dictation" },
+                    format!(
+                        "{}   ·   {} word{}",
+                        e.stamp,
+                        count,
+                        if count == 1 { "" } else { "s" }
+                    ),
+                    if e.note { LILAC } else { MINT },
+                )
+            };
+            text(title, s + 46, 113, w - 148, 3, tint);
+            text(&subtitle, s + 47, 146, w - 40, 0, DIM);
             for y in [166, h - 122] {
                 fill(dc, p(s + 45), p(y), p(w - 47), p(y) + 1, LINE)
             }
@@ -561,10 +754,15 @@ impl Library {
                 ("Library unavailable", "Check the local folder and refresh.")
             } else if !self.query.is_empty() {
                 ("No matches", "Try another word or clear the search.")
+            } else if self.tab == 3 {
+                (
+                    "Nothing pinned yet",
+                    "Open an entry and choose Pin or press Ctrl + P.",
+                )
             } else if self.tab == 2 {
                 (
-                    "No voice notes yet",
-                    "Choose Start voice note from the dock.",
+                    "No notes yet",
+                    "Record a voice note or press Ctrl + N to write one.",
                 )
             } else if !self.saving {
                 ("History paused", "Turn on history to save dictations.")
@@ -590,6 +788,14 @@ impl Library {
             0,
             DIM,
         );
+        let help = if draft {
+            "Ctrl + S   Save note      Esc   Cancel"
+        } else if self.selected.is_some() {
+            "Ctrl + P   Pin      Ctrl + E   Edit copy"
+        } else {
+            "Ctrl + N   New note"
+        };
+        text(help, s + 28, h - 28, w - 124, 0, DIM);
         EndPaint(self.w, ps.as_ptr());
     }
     unsafe fn draw(&self, a: &Draw) {
@@ -617,7 +823,7 @@ impl Library {
             }
             self.label(
                 dc,
-                if e.note { "Voice note" } else { "Dictation" },
+                if e.note { "Note" } else { "Dictation" },
                 16,
                 y + 24,
                 102,
@@ -625,16 +831,31 @@ impl Library {
                 if e.note { LILAC } else { MINT },
                 false,
             );
-            self.label(dc, &e.stamp, 107, y + 24, end, 0, DIM, false);
+            self.label(
+                dc,
+                &e.stamp,
+                102,
+                y + 24,
+                end - if e.pinned { 24 } else { 0 },
+                0,
+                DIM,
+                false,
+            );
+            if e.pinned {
+                self.label(dc, "★", end - 21, y + 24, end, 1, MINT, true);
+            }
             self.label(dc, &e.preview, 16, y + 52, end, 1, WHITE, false);
             return;
         }
-        if !(ALL..=RELOAD).contains(&id) {
+        if !(ALL..=NEW).contains(&id) {
             return;
         }
-        let active = id == self.tab + ALL;
+        let active = id == TABS[self.tab];
+        let pinned = self.selected().is_some_and(|e| e.pinned);
         let (mut bg, fg) = match id {
-            COPY => (MINT, BG),
+            COPY | NEW => (MINT, BG),
+            PIN if pinned => (SELECT, MINT),
+            PIN => (FIELD, WHITE),
             DELETE => (FIELD, 0xACA6FF),
             TOGGLE if self.saving => (SELECT, MINT),
             TOGGLE => (FIELD, DIM),
@@ -651,7 +872,7 @@ impl Library {
             0,
             r.r,
             r.b,
-            if matches!(id, COPY | DELETE) {
+            if matches!(id, COPY | DELETE | PIN | EDIT) {
                 PANEL
             } else {
                 BG
@@ -664,6 +885,10 @@ impl Library {
             if a.state & 16 != 0 { WHITE } else { bg },
         );
         let title = match id {
+            COPY if self.mode != Mode::Read => "Save note",
+            EDIT if self.mode != Mode::Read => "Cancel",
+            PIN if pinned => "★  Unpin",
+            PIN => "☆  Pin",
             COPY if self.copied => "Copied",
             TOGGLE if self.saving => "●   History on",
             TOGGLE => "○   History paused",
@@ -676,23 +901,56 @@ impl Library {
             r.b * 48 / self.dpi,
             r.r * 96 / self.dpi - 1,
             1,
-            fg,
+            if a.state & 4 != 0 {
+                if bg == MINT {
+                    0x675f4c
+                } else {
+                    0x79746d
+                }
+            } else {
+                fg
+            },
             true,
         );
     }
     unsafe fn command(&mut self, id: usize, event: usize) {
+        if self.mode != Mode::Read {
+            match (id, event) {
+                (COPY, 0) => self.end_draft(true),
+                (EDIT, 0) => self.end_draft(false),
+                (BODY, 0x300) => self.scrollbar(),
+                (TOGGLE, 0) => {
+                    toggle(self.w);
+                    self.saving = enabled();
+                    repaint(self.controls[TOGGLE]);
+                }
+                _ => {}
+            }
+            return;
+        }
         match id {
+            NEW if event == 0 => self.start_draft(Mode::New),
+            EDIT if event == 0 => self.start_draft(Mode::EditCopy),
+            PIN if event == 0 && self.readable => {
+                if let Some(i) = self.selected {
+                    if self.rows[i].toggle_pin().is_err() {
+                        error(self.w, "Could not change this pin. Refresh and try again.");
+                    } else {
+                        self.filter(Some(self.rows[i].path.clone()));
+                    }
+                }
+            }
             SEARCH if event == 0x300 => {
                 SetTimer(self.w, 1, 180, 0);
             }
             LIST if event == 1 => {
                 self.select(SendMessageW(self.controls[LIST], 0x188, 0, 0) as usize)
             }
-            ALL..=NOTES if event == 0 => {
-                self.tab = id - ALL;
+            ALL..=NOTES | PINNED if event == 0 => {
+                self.tab = TABS.iter().position(|&x| x == id).unwrap();
                 self.filter(None);
             }
-            COPY if event == 0 => {
+            COPY if event == 0 && self.readable => {
                 if copy(self.w, &self.text) {
                     self.copied = true;
                     repaint(self.controls[COPY]);
@@ -704,10 +962,10 @@ impl Library {
             TOGGLE if event == 0 => {
                 toggle(self.w);
             }
-            DELETE if event == 0 => {
+            DELETE if event == 0 && self.readable => {
                 if let Some(entry) = self.selected().cloned() {
                     let prompt = if entry.note {
-                        "Permanently delete this voice note and its original text file?"
+                        "Permanently delete this note and its original text file?"
                     } else {
                         "Permanently delete this dictation from history?"
                     };
@@ -725,6 +983,8 @@ impl Library {
                             )
                         } else if fs::remove_file(entry.path).is_err() {
                             error(self.w, "Could not delete this file.")
+                        } else if entry.pinned {
+                            let _ = fs::remove_file(entry.pin);
                         }
                         self.reload(false);
                     }
@@ -735,6 +995,9 @@ impl Library {
         }
     }
     unsafe fn search(&mut self) {
+        if self.mode != Mode::Read {
+            return;
+        }
         let mut buf = [0u16; 241];
         let n = GetWindowTextW(self.controls[SEARCH], buf.as_mut_ptr(), 241);
         self.query = String::from_utf16_lossy(&buf[..n as usize]);
@@ -742,6 +1005,9 @@ impl Library {
     }
 }
 unsafe extern "system" fn library_proc(w: H, msg: u32, a: usize, b: H) -> H {
+    if msg == 0x10 && !UI.with(|cell| cell.try_borrow().is_ok_and(|ui| ui.confirm_discard())) {
+        return 0;
+    }
     if msg == 0x201 {
         UI.with(|cell| {
             if let Ok(ui) = cell.try_borrow() {
@@ -912,9 +1178,26 @@ pub(super) unsafe fn run() {
         if msg[1] as u32 == 0x100 {
             let ctrl = GetKeyState(17) < 0;
             let focus = GetFocus();
+            let drafting = UI.with(|u| u.borrow().mode != Mode::Read);
+            let shortcut = match msg[2] {
+                27 if drafting => Some(EDIT),
+                83 if ctrl && drafting => Some(COPY),
+                78 if ctrl && !drafting => Some(NEW),
+                69 if ctrl && !drafting => Some(EDIT),
+                80 if ctrl && !drafting => Some(PIN),
+                13 if focus == controls[LIST] => Some(COPY),
+                67 if ctrl && focus == controls[LIST] => Some(COPY),
+                _ => None,
+            };
+            if let Some(id) = shortcut {
+                if IsWindowEnabled(controls[id]) != 0 && IsWindowVisible(controls[id]) != 0 {
+                    SendMessageW(controls[id], 0xf5, 0, 0);
+                }
+                continue;
+            }
             match msg[2] {
                 27 => {
-                    if focus == controls[SEARCH] && UI.with(|u| !u.borrow().query.is_empty()) {
+                    if focus == controls[SEARCH] && SendMessageW(focus, 14, 0, 0) > 0 {
                         set(focus, "");
                     } else {
                         break;
@@ -922,9 +1205,7 @@ pub(super) unsafe fn run() {
                     continue;
                 }
                 9 => {
-                    let order = [
-                        SEARCH, ALL, DICT, NOTES, LIST, BODY, COPY, DELETE, TOGGLE, RELOAD,
-                    ];
+                    let order = ORDER;
                     let pos = order
                         .iter()
                         .position(|&id| controls[id] == focus)
@@ -936,8 +1217,7 @@ pub(super) unsafe fn run() {
                     };
                     for n in 1..=order.len() {
                         let id = order[(pos + n * step) % order.len()];
-                        if (BODY == id || id == COPY || id == DELETE)
-                            && UI.with(|u| u.borrow().selected.is_none())
+                        if IsWindowVisible(controls[id]) == 0 || IsWindowEnabled(controls[id]) == 0
                         {
                             continue;
                         }
@@ -946,7 +1226,7 @@ pub(super) unsafe fn run() {
                     }
                     continue;
                 }
-                70 if ctrl => {
+                70 if ctrl && !drafting => {
                     SetFocus(controls[SEARCH]);
                     SendMessageW(controls[SEARCH], 0xb1, 0, -1);
                     continue;
@@ -956,6 +1236,8 @@ pub(super) unsafe fn run() {
                     continue;
                 }
                 13 if focus == controls[SEARCH] => {
+                    KillTimer(w, 1);
+                    UI.with(|u| u.borrow_mut().search());
                     SetFocus(controls[LIST]);
                     continue;
                 }
@@ -998,7 +1280,7 @@ mod tests {
         )?;
         assert!(store(&dir, "  ")?.is_none());
         let new = store(&dir, "A new message")?.unwrap();
-        let rows = scan(&dir)?;
+        let mut rows = scan(&dir)?;
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].path, new);
         assert_eq!(rows[1].stamp, "Nov 14, 2020   ·   16:55");
@@ -1007,6 +1289,18 @@ mod tests {
         assert_eq!(filtered(&rows, 1, "message"), vec![0]);
         assert!(filtered(&rows, 2, "message").is_empty());
         assert_eq!(filtered(&rows, 0, "").len(), 2);
+        assert_eq!(filtered(&rows, 0, "paragraph NOV café"), vec![1]);
+        assert!(filtered(&rows, 0, "new paragraph").is_empty());
+        assert!(filtered(&rows, 3, "").is_empty());
+        let before = fs::read(&old)?;
+        rows[1].toggle_pin()?;
+        assert_eq!(filtered(&scan(&dir)?, 3, "cafÉ"), vec![1]);
+        assert_eq!(fs::metadata(&rows[1].pin)?.len(), 0);
+        rows[1].toggle_pin()?;
+        assert_eq!(fs::read(&old)?, before);
+        assert!(filtered(&scan(&dir)?, 3, "").is_empty());
+        fs::remove_dir(dir.join("Pins/Notes"))?;
+        fs::remove_dir(dir.join("Pins"))?;
         fs::write(dir.join(PAUSED), "")?;
         assert!(store(&dir, "Private")?.is_none());
         assert_eq!(scan(&dir)?.len(), 2);

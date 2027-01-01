@@ -32,8 +32,22 @@ fn load_selection() {
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex,
 };
+
+// A single replaceable slot per recording. Slow repaints never build up a
+// backlog of provisional text or block the microphone.
+#[derive(Default, Clone)]
+pub(super) struct Preview(Arc<Mutex<Option<String>>>);
+impl Preview {
+    pub fn publish(&self, text: &str) {
+        let start = text.char_indices().rev().nth(119).map_or(0, |(i, _)| i);
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(text[start..].to_owned());
+    }
+    pub fn take(&self) -> Option<String> {
+        self.0.try_lock().ok()?.take()
+    }
+}
 
 const RATE: usize = 16000;
 const FRAME: usize = RATE / 50;
@@ -113,6 +127,7 @@ pub(super) enum Part {
     Finish,
 }
 pub(super) struct Session {
+    pub preview: Option<Preview>,
     tx: mpsc::Sender<Part>,
     result: mpsc::Receiver<Reply>,
     cancelled: Arc<AtomicBool>,
@@ -122,21 +137,23 @@ pub(super) struct Session {
     stream: bool,
 }
 impl Session {
-    pub fn start(model: Model, tidy: bool, note: bool) -> Self {
+    pub fn start(model: Model, tidy: bool, note: bool, preview: bool) -> Self {
         let fast = model == Model::Auto && !note;
         let stream = model == Model::TinyAsr || (fast && streaming::installed());
-        Self::spawn(model, tidy, fast, stream)
+        Self::spawn(model, tidy, fast, stream, preview)
     }
-    fn spawn(model: Model, tidy: bool, fast: bool, stream: bool) -> Self {
+    fn spawn(model: Model, tidy: bool, fast: bool, stream: bool, show: bool) -> Self {
         let hybrid = model == Model::Auto;
         let model = if fast { Model::Base } else { model };
         let (tx, rx) = mpsc::channel();
         let (answer, result) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = cancelled.clone();
+        let preview = show.then(Preview::default);
+        let output = preview.clone();
         thread::spawn(move || {
             if stream {
-                let reply = streaming::run(rx, &stop, tidy, hybrid);
+                let reply = streaming::run(rx, &stop, tidy, hybrid, output.as_ref());
                 let _ = answer.send(reply);
                 return;
             }
@@ -165,7 +182,12 @@ impl Session {
                             active = Model::Base;
                         }
                         match decoded {
-                            Ok(line) => text = merge(text, Ok(line)).ok(),
+                            Ok(line) => {
+                                text = merge(text, Ok(line)).ok();
+                                if let (Some(slot), Some(t)) = (&output, &text) {
+                                    slot.publish(t);
+                                }
+                            }
                             Err("No speech heard") => {}
                             Err(e) => {
                                 failed = Some(e);
@@ -183,6 +205,7 @@ impl Session {
             let _ = answer.send(reply);
         });
         Self {
+            preview,
             tx,
             result,
             cancelled,
@@ -235,7 +258,7 @@ impl Session {
 
     // Replay through the existing pause-aware decoder only when Auto needs recovery.
     pub(super) fn retry(audio: &[i16], tidy: bool) -> Reply {
-        let mut session = Self::spawn(Model::Base, tidy, true, false);
+        let mut session = Self::spawn(Model::Base, tidy, true, false, false);
         let mut pcm = Vec::new();
         for part in audio.chunks(800) {
             pcm.extend_from_slice(part);
@@ -299,12 +322,12 @@ fn fast_dictation() {
     let continuous = vec![800; RATE * 7];
     assert!(boundary(&continuous, true).is_some());
     assert_eq!(boundary(&continuous, false), None);
-    assert!(Session::start(Model::Auto, true, false).fast);
-    assert!(!Session::start(Model::Auto, true, true).fast);
-    assert!(!Session::start(Model::Small, true, false).fast);
-    assert!(!Session::start(Model::Auto, true, true).stream);
-    assert!(!Session::start(Model::Tiny, true, false).stream);
-    assert!(Session::start(Model::TinyAsr, true, true).stream);
+    assert!(Session::start(Model::Auto, true, false, false).fast);
+    assert!(!Session::start(Model::Auto, true, true, false).fast);
+    assert!(!Session::start(Model::Small, true, false, false).fast);
+    assert!(!Session::start(Model::Auto, true, true, false).stream);
+    assert!(!Session::start(Model::Tiny, true, false, false).stream);
+    assert!(Session::start(Model::TinyAsr, true, true, true).stream);
 }
 #[test]
 fn trim_and_split() {
@@ -338,7 +361,7 @@ pub fn test_wav(path: &std::ffi::OsStr, model: Model) -> Reply {
                     && bytes[14..16] == [16, 0]
             }
             b"data" if valid => {
-                let mut session = Session::start(model, true, false);
+                let mut session = Session::start(model, true, false, false);
                 let mut pcm = vec![];
                 for part in bytes.chunks(1600) {
                     pcm.extend(

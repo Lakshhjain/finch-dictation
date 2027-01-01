@@ -1,18 +1,22 @@
 use super::*;
 
-pub const WIDTH: i32 = 300;
-pub const HEIGHT: i32 = 116;
-const BUTTON: i32 = 256;
-const EDGE: i32 = 298;
+pub const WIDTH: i32 = 376;
+pub const HEIGHT: i32 = 158;
+const EDGE: i32 = WIDTH - 2;
 
-const BG: u32 = 0x171515;
-const HOVER: u32 = 0x333030;
-const WHITE: u32 = 0xfafafa;
+const BG: u32 = 0x151311;
+const HOVER: u32 = 0x2b2925;
+const WHITE: u32 = 0xf7f7f5;
 const GREEN: u32 = 0xb6f974;
+const DIM: u32 = 0xbdb6ad;
+const LINE: u32 = 0x423e39;
+const CORAL: u32 = 0x938aff;
+const LILAC: u32 = 0xffc6be;
+const TAB_IDLE: u32 = 0x89847d;
 
 #[link(name = "gdi32")]
 extern "system" {
-    fn CombineRgn(out: H, a: H, b: H, op: i32) -> i32;
+    fn GetTextExtentPoint32W(dc: H, text: *const u16, count: i32, size: *mut i32) -> i32;
     fn CreatePen(style: i32, width: i32, color: u32) -> H;
     fn MoveToEx(dc: H, x: i32, y: i32, previous: H) -> i32;
     fn LineTo(dc: H, x: i32, y: i32) -> i32;
@@ -21,12 +25,18 @@ extern "system" {
 
 // Window regions keep the area around the controls clickable in the underlying app.
 type Shape = (i32, i32, i32, i32, i32);
-const TAB: Shape = (287, 8, EDGE, 60, 11);
-const MIC: Shape = (BUTTON, 2, EDGE, 66, 42);
-const NOTE: Shape = (BUTTON, 71, EDGE, 113, 42);
-const LIVE: Shape = (34, 2, EDGE, 66, 42);
-const TALK_TIP: Shape = (80, 12, 246, 56, 44);
-const NOTE_TIP: Shape = (5, 71, 246, 113, 42);
+const TAB: Shape = (363, 8, EDGE, 60, 11);
+const MENU: Shape = (102, 3, EDGE, 153, 34);
+const LIVE: Shape = (2, 2, EDGE, 76, 36);
+const CAPTION: Shape = (2, 2, EDGE, 114, 36);
+const NOTICE: Shape = (87, 6, EDGE, 62, 34);
+
+pub(super) fn row(y: i32) -> usize {
+    ((y - 6) / 48).clamp(0, 2) as usize
+}
+pub(super) fn pause_hit(pos: H) -> bool {
+    (260..312).contains(&(pos as i16)) && (12..66).contains(&((pos >> 16) as i16))
+}
 unsafe fn region((l, t, r, b, d): Shape) -> H {
     CreateRoundRectRgn(l, t, r + 1, b + 1, d, d)
 }
@@ -91,10 +101,65 @@ unsafe fn label(dc: H, s: &str, x: i32, y: i32, r: i32, sz: i32, bold: i32, c: u
     SelectObject(dc, old);
     DeleteObject(font);
 }
+// Measure with the selected Windows font so the most recent words always fit.
+unsafe fn caption(dc: H, text: &str) {
+    let font = CreateFontW(
+        -16,
+        0,
+        0,
+        0,
+        450,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        5,
+        0,
+        wide("Segoe UI").as_ptr(),
+    );
+    let old = SelectObject(dc, font);
+    let fits = |s: &str| {
+        let chars = wide(s);
+        let mut size = [0; 2];
+        GetTextExtentPoint32W(
+            dc,
+            chars.as_ptr(),
+            (chars.len() - 1) as i32,
+            size.as_mut_ptr(),
+        );
+        size[0] <= 330
+    };
+    let mut text = text;
+    let mut clipped = false;
+    while !fits(text) && !text.is_empty() {
+        text = text
+            .split_once(' ')
+            .map(|(_, t)| t)
+            .unwrap_or_else(|| &text[text.chars().next().unwrap().len_utf8()..]);
+        clipped = true;
+    }
+    SelectObject(dc, old);
+    DeleteObject(font);
+    if clipped {
+        label(dc, "…", 16, 76, 36, 15, 400, DIM);
+    }
+    label(
+        dc,
+        text,
+        if clipped { 35 } else { 22 },
+        76,
+        367,
+        16,
+        450,
+        WHITE,
+    );
+}
 impl App {
     pub(super) fn dismiss_hover(&mut self, inside: bool) {
         self.hover = false;
-        self.over_note = false;
+        self.hover_row = 0;
         self.hover_until = None;
         self.outside_since = None;
         self.hover_blocked = inside;
@@ -123,30 +188,31 @@ impl App {
     }
     fn dock_state(&self) -> u8 {
         if self.mic.is_some() {
-            3
-        } else if self.job.is_some() || self.wait > 0 || self.hover_blocked || !self.hover {
+            if self.show_preview {
+                4
+            } else {
+                3
+            }
+        } else if self.job.is_some() || self.wait > 0 {
             0
-        } else if self.over_note {
+        } else if self.notice.is_some() {
             2
-        } else {
+        } else if self.hover && !self.hover_blocked {
             1
+        } else {
+            0
         }
     }
     pub(super) unsafe fn layout(&mut self, w: H) {
         let state = self.dock_state();
         if self.drawn != Some(state) {
             let area = region(match state {
-                0 => TAB,
+                1 => MENU,
+                2 => NOTICE,
                 3 => LIVE,
-                _ => MIC,
+                4 => CAPTION,
+                _ => TAB,
             });
-            if state == 1 || state == 2 {
-                for shape in [NOTE, if state == 2 { NOTE_TIP } else { TALK_TIP }] {
-                    let part = region(shape);
-                    CombineRgn(area, area, part, 2);
-                    DeleteObject(part);
-                }
-            }
             if SetWindowRgn(w, area, 1) == 0 {
                 DeleteObject(area);
             } else {
@@ -155,79 +221,193 @@ impl App {
         }
         InvalidateRect(w, 0, 0);
     }
-    pub(super) fn note_hit(&self, y: i32) -> bool {
-        self.hover && self.dock_state() != 3 && y >= 68
+    unsafe fn draw_menu(&self, dc: H) {
+        pill(dc, MENU, BG, LINE);
+        for (i, (title, key)) in [
+            ("Dictate", "Left Alt"),
+            ("Voice note", self.note_key),
+            ("Library", self.library_key),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let y = 30 + 48 * i as i32;
+            let active = i == self.hover_row;
+            if active {
+                pill(dc, (109, y - 21, 367, y + 21, 22), HOVER, HOVER);
+            }
+            let tint = if active { GREEN } else { DIM };
+            match i {
+                0 => {
+                    for (n, h) in [3, 7, 10, 5, 3].into_iter().enumerate() {
+                        let x = 124 + n as i32 * 4;
+                        fill(dc, x, y - h, x + 2, y + h, tint);
+                    }
+                }
+                1 => {
+                    pill(
+                        dc,
+                        (124, y - 9, 141, y + 10, 4),
+                        if active { HOVER } else { BG },
+                        tint,
+                    );
+                    for j in [-4, 0, 4] {
+                        fill(
+                            dc,
+                            128,
+                            y + j,
+                            if j == 4 { 133 } else { 137 },
+                            y + j + 1,
+                            tint,
+                        );
+                    }
+                }
+                _ => {
+                    for x in [125, 130, 135] {
+                        fill(dc, x, y - 8, x + 2, y + 8, tint);
+                    }
+                    line(dc, &[(139, y - 7), (143, y + 8)], tint);
+                }
+            }
+            label(dc, title, 155, y - 13, 261, 16, 600, WHITE);
+            let start = if i == 0 { 286 } else { 265 };
+            pill(dc, (start, y - 13, 355, y + 13, 12), BG, LINE);
+            label(dc, key, start + 10, y - 13, 354, 13, 500, tint);
+        }
+    }
+    unsafe fn draw_live(&self, dc: H, m: &Mic) {
+        let paused = self.paused_at.is_some();
+        let tint = if paused {
+            DIM
+        } else if self.note {
+            LILAC
+        } else {
+            GREEN
+        };
+        pill(dc, if self.show_preview { CAPTION } else { LIVE }, BG, LINE);
+        for (i, size) in m.levels.iter().enumerate() {
+            let x = 22 + i as i32 * 5;
+            let h = *size + 1;
+            fill(dc, x, 39 - h, x + 3, 39 + h, tint);
+        }
+        let seconds = self.elapsed(m).as_secs();
+        let limit: u64 = if self.note { 900 } else { 90 };
+        label(dc, self.status, 92, 11, 192, 16, 650, tint);
+        label(
+            dc,
+            &format!("{:02}:{:02}", seconds / 60, seconds % 60),
+            195,
+            11,
+            255,
+            15,
+            600,
+            if limit.saturating_sub(seconds) <= 10 {
+                CORAL
+            } else {
+                WHITE
+            },
+        );
+        let hint = if self.held {
+            "Release Alt to finish"
+        } else if paused {
+            "Resume or finish"
+        } else {
+            "Esc to discard"
+        };
+        label(dc, hint, 92, 35, 259, 14, 400, DIM);
+        if !self.held {
+            pill(dc, (264, 18, 306, 60, 42), HOVER, LINE);
+            if paused {
+                for n in 0..11 {
+                    let h = 7 - n * 6 / 10;
+                    fill(dc, 281 + n, 39 - h, 282 + n, 39 + h, GREEN);
+                }
+            } else {
+                for x in [280, 287] {
+                    fill(dc, x, 32, x + 3, 46, WHITE);
+                }
+            }
+        }
+        pill(dc, (315, 18, 357, 60, 42), 0x262137, 0x41325a);
+        pill(dc, (329, 32, 343, 46, 5), CORAL, CORAL);
+        if self.show_preview {
+            fill(dc, 22, 68, 355, 69, LINE);
+            if paused {
+                label(dc, "Microphone paused", 22, 76, 354, 15, 400, DIM);
+            } else if self.caption.is_empty() {
+                label(dc, "Waiting for speech…", 22, 76, 354, 15, 400, DIM);
+            } else {
+                caption(dc, &self.caption);
+            }
+        }
     }
     unsafe fn draw(&self, dc: H) {
         fill(dc, 0, 0, WIDTH, HEIGHT, BG);
-        let outline = 0x494744;
         match self.dock_state() {
-            0 => pill(
-                dc,
-                TAB,
-                0x100f0f,
-                if self.job.is_some() || self.wait > 0 {
+            0 => {
+                let busy = self.job.is_some() || self.wait > 0;
+                let mark = if busy {
                     GREEN
                 } else {
-                    0x777572
-                },
-            ),
-            1 | 2 => {
-                pill(dc, MIC, if self.over_note { BG } else { HOVER }, outline);
-                pill(dc, NOTE, if self.over_note { HOVER } else { BG }, outline);
-                pill(dc, (273, 22, 282, 36, 9), WHITE, WHITE);
-                line(
+                    match self.status {
+                        "Finch" | "Cancelled" | "" => TAB_IDLE,
+                        "Sent to app" | "Note saved" | "Copied" => GREEN,
+                        _ => CORAL,
+                    }
+                };
+                pill(dc, TAB, BG, if busy { GREEN } else { 0x706b66 });
+                fill(
                     dc,
-                    &[
-                        (269, 32),
-                        (269, 36),
-                        (272, 39),
-                        (277, 40),
-                        (282, 39),
-                        (285, 36),
-                        (285, 32),
-                    ],
+                    367,
+                    if busy { 17 } else { 25 },
+                    370,
+                    if busy { 51 } else { 43 },
+                    mark,
+                );
+            }
+            1 => self.draw_menu(dc),
+            2 => {
+                pill(dc, NOTICE, BG, LINE);
+                let action = match self.status {
+                    "Ready to copy" | "Clipboard busy" | "History save failed" => "Copy text",
+                    "Note saved" => "Open",
+                    _ => "",
+                };
+                let ok = matches!(self.status, "Note saved" | "Copied");
+                pill(
+                    dc,
+                    (105, 30, 113, 38, 8),
+                    if ok { GREEN } else { CORAL },
+                    BG,
+                );
+                label(
+                    dc,
+                    self.status,
+                    123,
+                    21,
+                    if action.is_empty() { 361 } else { 271 },
+                    15,
+                    600,
                     WHITE,
                 );
-                line(dc, &[(277, 40), (277, 46)], WHITE);
-                line(dc, &[(273, 46), (282, 46)], WHITE);
-                pill(dc, (269, 83, 286, 102, 5), BG, GREEN);
-                for y in [88, 92, 96] {
-                    fill(dc, 273, y, if y == 96 { 278 } else { 282 }, y + 1, GREEN);
-                }
-                if self.over_note {
-                    pill(dc, NOTE_TIP, BG, outline);
-                    label(dc, "Start voice note", 21, 79, 145, 16, 500, WHITE);
-                    label(dc, self.note_key, 148, 79, 240, 15, 650, GREEN);
-                } else {
-                    pill(dc, TALK_TIP, BG, outline);
-                    label(dc, "Dictate", 99, 21, 166, 17, 500, WHITE);
-                    label(dc, "Left Alt", 170, 21, 237, 16, 650, GREEN);
+                if !action.is_empty() {
+                    pill(dc, (276, 18, 361, 50, 20), HOVER, LINE);
+                    label(
+                        dc,
+                        action,
+                        if action == "Open" { 300 } else { 287 },
+                        21,
+                        359,
+                        14,
+                        600,
+                        GREEN,
+                    );
                 }
             }
             _ => {
-                pill(dc, LIVE, BG, outline);
-                let Some(m) = &self.mic else { return };
-                for i in 0..5 {
-                    let n = (self.ticks / 3 + i * 2).rem_euclid(10);
-                    let size = 3 + m.level * (5 + n) / 10;
-                    let x = 51 + i * 6;
-                    fill(dc, x, 34 - size, x + 3, 34 + size, 0x918aff);
+                if let Some(m) = &self.mic {
+                    self.draw_live(dc, m);
                 }
-                let secs = m.started.elapsed().as_secs();
-                let hint = format!(
-                    "{:02}:{:02}   {}",
-                    secs / 60,
-                    secs % 60,
-                    if self.held {
-                        "Release Alt"
-                    } else {
-                        "Click to stop"
-                    }
-                );
-                label(dc, self.status, 92, 8, 265, 17, 650, WHITE);
-                label(dc, &hint, 92, 32, 264, 14, 400, 0xc4bdb9);
-                pill(dc, (269, 26, 285, 42, 5), 0x918aff, 0x918aff);
             }
         }
     }
@@ -246,6 +426,38 @@ pub(super) unsafe fn paint(w: H, a: &App) {
     EndPaint(w, ps.as_ptr());
 }
 
+#[test]
+fn click_targets_and_pause_clock() {
+    assert_eq!([30, 78, 126].map(row), [0, 1, 2]);
+    assert!(pause_hit((39 << 16) | 285));
+    assert!(!pause_hit((39 << 16) | 336));
+    assert!(!pause_hit((88 << 16) | 285));
+    let now = Instant::now();
+    let mut app = App {
+        show_preview: true,
+        paused_at: Some(now - Duration::from_secs(70)),
+        mic: Some(Mic {
+            device: 0,
+            headers: Box::default(),
+            buffers: Box::new([[0; 800]; N]),
+            index: 0,
+            pcm: vec![],
+            levels: [0; 11],
+            started: now - Duration::from_secs(75),
+        }),
+        ..Default::default()
+    };
+    assert_eq!(app.dock_state(), 4);
+    assert_eq!(
+        app.elapsed(app.mic.as_ref().unwrap()),
+        Duration::from_secs(5)
+    );
+    app.show_preview = false;
+    assert_eq!(app.dock_state(), 3);
+    app.mic = None;
+    app.notice = Some(now);
+    assert_eq!(app.dock_state(), 2);
+}
 #[test]
 fn hover_timeout_and_reentry() {
     let now = Instant::now();
